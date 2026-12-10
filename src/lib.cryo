@@ -1,0 +1,56 @@
+///! `cryo-tar`: tar archives from Cryo.
+///!
+///! A `Reader` walks the entries of an archive read from any `Read`, and a
+///! `Writer` writes one to any `Write`, a stream at a time, so archives of
+///! any size pass through in constant memory. `extract` unpacks an archive
+///! into a directory without letting an entry's path or link reach outside
+///! it, and `Writer.append_directory_all` packs one. Every failure is a
+///! `TarError`.
+///!
+///! ```cryo
+///! import Tar::{ ExtractOptions, TarError, Writer };
+///! import std::fs::file::{ File };
+///! import std::fs::path::{ Path };
+///!
+///! function pack(directory: Path, archive: Path) -> Result<(), TarError> {
+///!     mut file: File = File::create(archive)?;
+///!     mut writer: Writer<File> = Writer::new(&file);
+///!     writer.append_directory_all("package", directory)?;
+///!     return writer.finish();
+///! }
+///!
+///! function unpack(archive: Path, destination: Path) -> Result<(), TarError> {
+///!     mut file: File = File::open(archive)?;
+///!     Tar::extract(&file, destination, &ExtractOptions::new())?;
+///!     return Result::Ok(());
+///! }
+///! ```
+///!
+///! The library is written in Cryo alone: there is nothing to link and
+///! nothing to install. It reads POSIX ustar archives with PAX extended
+///! headers, GNU tar's archives with long names and base-256 numbers, and
+///! the original Unix format; it writes PAX archives by default, or GNU or
+///! plain ustar ones on request.
+
+namespace Tar;
+
+module {
+    block;
+    error;
+    extract;
+    header;
+    pax;
+    platform;
+    reader;
+    writer;
+}
+
+export Tar::error::{ TarError };
+export Tar::extract::{ ExtractOptions, ExtractSummary, SymlinkPolicy, extract, extract_from };
+export Tar::header::{ DEFAULT_DIRECTORY_MODE, DEFAULT_FILE_MODE, EntryType, Header, PaxRecord };
+export Tar::reader::{ DEFAULT_METADATA_LIMIT, Reader };
+export Tar::writer::{ Format, Writer };
+
+/// The size of a tar block: every header is one, and an entry's data is
+/// padded to a whole number of them.
+public const BLOCK_SIZE: i64 = 512;

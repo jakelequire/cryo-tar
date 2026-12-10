@@ -1,0 +1,8 @@
+[project]
+project_name = "tarball"
+target_type = "executable"
+entry_point = "src/main.cryo"
+output_dir = "build"
+
+[dependencies]
+cryo-tar = { path = "../..", version = "0.1" }

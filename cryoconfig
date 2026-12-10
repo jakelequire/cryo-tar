@@ -1,0 +1,12 @@
+[project]
+project_name = "cryo-tar"
+output_dir = "build"
+
+[lib]
+name = "cryo-tar"
+source_dir = "src"
+version = "0.1.0"
+
+[compiler]
+
+[dependencies]

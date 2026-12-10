@@ -1,0 +1,385 @@
+![config(testing)]
+namespace round_trip_tests;
+
+// Archives this library writes, read back by it: every kind of entry, the
+// three formats, and the values that need more than a ustar header.
+
+import Tar::{ EntryType, Format, Header, PaxRecord, Reader, TarError, Writer };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::slice::{ Slice };
+import std::io::cursor::{ Cursor };
+import std::io::error::{ IoErrorKind };
+import std::io::traits::{ Read, Write };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, TarError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// `length` bytes that do not repeat with any short period.
+function sample(length: i64) -> Array<u8> {
+    mut data: Array<u8> = Array::with_capacity(length);
+    mut index: i64 = 0;
+    while (index < length) {
+        data.push(((index * 7 + index / 251) % 256) as u8);
+        index++;
+    }
+    return data;
+}
+
+/// An archive of `headers`, each with `sample(size)` data, in `format`.
+function archive(headers: &Array<Header>, format: Format) -> Result<Array<u8>, TarError> {
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut writer: Writer<Cursor> = Writer::new(&sink);
+        writer.set_format(format);
+        for (header in headers.iterate_references()) {
+            const data: Array<u8> = sample(header.size());
+            writer.append(header, data.as_slice())?;
+        }
+        writer.finish()?;
+    }
+    return Result::Ok(sink.into_inner());
+}
+
+/// Every header in `bytes`, each entry's data checked against `sample`.
+function headers_of(bytes: Array<u8>) -> Result<Array<Header>, TarError> {
+    mut source: Cursor = Cursor::new(bytes);
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    mut headers: Array<Header> = Array::new();
+    loop {
+        match (reader.next_entry()?) {
+            Option::Some(header) => {
+                const data: Array<u8> = reader.read_data()?;
+                if (data.as_slice() != sample(header.size()).as_slice()) {
+                    return Result::Err(TarError::InvalidState(String::from_str("match the data written")));
+                }
+                headers.push(header);
+            }
+            Option::None => { return Result::Ok(headers); }
+        }
+    }
+}
+
+/// The one header in an archive of `header` alone, in `format`.
+function round_trip(header: &Header, format: Format) -> Result<Header, TestError> {
+    mut headers: Array<Header> = Array::new();
+    headers.push(header.clone());
+    const bytes: Array<u8> = check(archive(&headers, format))?;
+    mut read: Array<Header> = check(headers_of(bytes))?;
+    expect_equal(read.length(), 1 as i64)?;
+    return Result::Ok(read.remove(0));
+}
+
+/// Every format.
+function all_formats() -> Array<Format> {
+    mut formats: Array<Format> = Array::new();
+    formats.push(Format::Pax);
+    formats.push(Format::Gnu);
+    formats.push(Format::Ustar);
+    return formats;
+}
+
+/// The formats that store long paths.
+function long_formats() -> Array<Format> {
+    mut formats: Array<Format> = Array::new();
+    formats.push(Format::Pax);
+    formats.push(Format::Gnu);
+    return formats;
+}
+
+/// A path of `length` bytes made of directories of ten characters.
+function long_path(length: i64) -> String {
+    mut path: String = String::new();
+    while (path.length() < length) {
+        if (!path.is_empty()) {
+            path.append("/");
+        }
+        path.append("directory");
+    }
+    path.truncate(length);
+    if (path.ends_with("/")) {
+        path.truncate(length - 1);
+        path.append("x");
+    }
+    return path;
+}
+
+![test]
+function every_kind_of_entry_reads_back() -> Result<(), TestError> {
+    mut headers: Array<Header> = Array::new();
+    headers.push(Header::directory("project"));
+    headers.push(Header::file("project/empty", 0));
+    headers.push(Header::file("project/one-block", 512));
+    headers.push(Header::file("project/odd", 1000));
+    headers.push(Header::file("project/large", 300000));
+    headers.push(Header::symlink("project/link", "odd"));
+    headers.push(Header::hard_link("project/hard", "project/odd"));
+    mut device: Header = Header::new(EntryType::CharacterDevice, "dev/null");
+    device.set_device(1, 3);
+    headers.push(device);
+    headers.push(Header::new(EntryType::Fifo, "pipe"));
+    for (format in all_formats().iterate_references()) {
+        const read: Array<Header> = check(headers_of(check(archive(&headers, format.clone()))?))?;
+        expect_equal(read.length(), headers.length())?;
+        expect_true(read[0].path() == "project/", "a directory's path ends in a slash")?;
+        expect_true(read[0].is_directory(), "directory")?;
+        expect_equal(read[1].size(), 0 as i64)?;
+        expect_equal(read[2].size(), 512 as i64)?;
+        expect_equal(read[3].size(), 1000 as i64)?;
+        expect_equal(read[4].size(), 300000 as i64)?;
+        expect_true(read[5].is_symlink() && read[5].link_target() == "odd", "symlink")?;
+        expect_true(read[6].is_hard_link() && read[6].link_target() == "project/odd", "hard link")?;
+        expect_true(read[7].entry_type() == EntryType::CharacterDevice, "device")?;
+        expect_equal(read[7].device_major(), 1 as u32)?;
+        expect_equal(read[7].device_minor(), 3 as u32)?;
+        expect_true(read[8].entry_type() == EntryType::Fifo, "fifo")?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function metadata_reads_back() -> Result<(), TestError> {
+    mut header: Header = Header::file("bin/tool", 10);
+    header.set_mode(0o4755);
+    header.set_uid(1000);
+    header.set_gid(100);
+    header.set_user_name("builder");
+    header.set_group_name("staff");
+    header.set_modified_time(1700000000, 0);
+    for (format in all_formats().iterate_references()) {
+        const read: Header = round_trip(&header, format.clone())?;
+        expect_equal(read.mode(), 0o4755 as u32)?;
+        expect_equal(read.uid(), 1000 as u64)?;
+        expect_equal(read.gid(), 100 as u64)?;
+        expect_true(read.user_name() == "builder", "user name")?;
+        expect_true(read.group_name() == "staff", "group name")?;
+        expect_equal(read.modified_time(), 1700000000 as i64)?;
+        expect_equal(read.modified_nanoseconds(), 0 as u32)?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function a_ustar_path_is_split_at_a_slash() -> Result<(), TestError> {
+    const path: String = long_path(200);
+    const header: Header = Header::file(path.as_str(), 3);
+    const read: Header = round_trip(&header, Format::Ustar)?;
+    expect_true(read.path() == path.as_str(), "the prefix and name join again")?;
+    expect_true(read.extensions().is_empty(), "no PAX records needed")?;
+    return Result::Ok(());
+}
+
+![test]
+function long_paths_and_links_use_each_format_s_encoding() -> Result<(), TestError> {
+    const path: String = long_path(600);
+    const target: String = long_path(300);
+    const header: Header = Header::symlink(path.as_str(), target.as_str());
+    for (format in long_formats().iterate_references()) {
+        const read: Header = round_trip(&header, format.clone())?;
+        expect_true(read.path() == path.as_str(), "a long path")?;
+        expect_true(read.link_target() == target.as_str(), "a long link target")?;
+    }
+    // A name with no slash to split at is too long for ustar.
+    mut name: String = String::new();
+    name.push_repeated('n', 120);
+    mut single: Array<Header> = Array::new();
+    single.push(Header::file(name.as_str(), 0));
+    match (archive(&single, Format::Ustar)) {
+        Result::Ok(_) => { return expect_true(false, "ustar refuses a long name"); }
+        Result::Err(error) => {
+            match (error) {
+                TarError::Unrepresentable(_, _) => { }
+                _ => { return expect_true(false, "an Unrepresentable error"); }
+            }
+        }
+    }
+    return Result::Ok(());
+}
+
+![test]
+function non_ascii_names_survive() -> Result<(), TestError> {
+    const header: Header = Header::symlink("données/naïve-ζ.txt", "cible-日本");
+    for (format in all_formats().iterate_references()) {
+        const read: Header = round_trip(&header, format.clone())?;
+        expect_true(read.path() == "données/naïve-ζ.txt", "path")?;
+        expect_true(read.link_target() == "cible-日本", "target")?;
+        expect_true(read.has_utf8_names(), "UTF-8")?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function large_values_need_pax_or_gnu() -> Result<(), TestError> {
+    mut header: Header = Header::file("huge-owner", 1);
+    header.set_uid(5000000000);
+    header.set_gid(3000000);
+    header.set_modified_time(-1000, 0);
+    mut long_owner: String = String::new();
+    long_owner.push_repeated('u', 40);
+    header.set_user_name(long_owner.as_str());
+    const pax: Header = round_trip(&header, Format::Pax)?;
+    expect_equal(pax.uid(), 5000000000 as u64)?;
+    expect_equal(pax.gid(), 3000000 as u64)?;
+    expect_equal(pax.modified_time(), -1000 as i64)?;
+    expect_true(pax.user_name() == long_owner.as_str(), "a long user name")?;
+
+    header.set_user_name("short");
+    const gnu: Header = round_trip(&header, Format::Gnu)?;
+    expect_equal(gnu.uid(), 5000000000 as u64)?;
+    expect_equal(gnu.gid(), 3000000 as u64)?;
+    expect_equal(gnu.modified_time(), -1000 as i64)?;
+
+    mut single: Array<Header> = Array::new();
+    single.push(header.clone());
+    return expect_true(archive(&single, Format::Ustar).is_err(), "ustar refuses them");
+}
+
+![test]
+function nanoseconds_and_pax_records_round_trip() -> Result<(), TestError> {
+    mut header: Header = Header::file("stamped", 5);
+    header.set_modified_time(1700000000, 123456789);
+    header.add_extension(PaxRecord::new("SCHILY.xattr.user.origin", "cryo"));
+    header.add_extension(PaxRecord::new("comment", "a value with = and\nnewline"));
+    const read: Header = round_trip(&header, Format::Pax)?;
+    expect_equal(read.modified_time(), 1700000000 as i64)?;
+    expect_equal(read.modified_nanoseconds(), 123456789 as u32)?;
+    expect_equal(read.extensions().length(), 2 as i64)?;
+    expect_true(read.extension("SCHILY.xattr.user.origin").unwrap() == Str::new("cryo").as_bytes(), "xattr")?;
+    expect_true(read.extension("comment").unwrap() == Str::new("a value with = and\nnewline").as_bytes(), "comment")?;
+    expect_true(read.extension("missing").is_none(), "no such record")?;
+
+    // A time before the epoch with a fraction.
+    header.set_modified_time(-2, 500000000);
+    const before: Header = round_trip(&header, Format::Pax)?;
+    expect_equal(before.modified_time(), -2 as i64)?;
+    expect_equal(before.modified_nanoseconds(), 500000000 as u32)?;
+
+    mut single: Array<Header> = Array::new();
+    single.push(header.clone());
+    return expect_true(archive(&single, Format::Gnu).is_err(), "only PAX stores records");
+}
+
+![test]
+function data_streams_through_the_writer_and_reader() -> Result<(), TestError> {
+    const data: Array<u8> = sample(200000);
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut writer: Writer<Cursor> = Writer::new(&sink);
+        check(writer.begin_entry(&Header::file("streamed", data.length())))?;
+        mut offset: i64 = 0;
+        while (offset < data.length()) {
+            mut end: i64 = offset + 777;
+            if (end > data.length()) { end = data.length(); }
+            writer.write(data.as_slice().subslice(offset, end))?;
+            offset = end;
+        }
+        expect_equal(writer.data_remaining(), 0 as i64)?;
+        mut source: Cursor = Cursor::new(sample(1000));
+        check(writer.append_from(&Header::file("copied", 1000), &source))?;
+        check(writer.finish())?;
+    }
+    mut source: Cursor = Cursor::new(sink.into_inner());
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    const first: Header = check(reader.next_entry())?.unwrap();
+    expect_true(first.path() == "streamed", "first entry")?;
+    mut restored: Array<u8> = Array::new();
+    mut chunk: [u8; 1000] = [0; 1000];
+    loop {
+        const count: i64 = reader.read(&chunk)?;
+        if (count == 0) { break; }
+        restored.append(Slice::<u8>::from_raw(&chunk[0], count));
+    }
+    expect_true(restored.as_slice() == data.as_slice(), "streamed data")?;
+    const second: Header = check(reader.next_entry())?.unwrap();
+    expect_true(second.path() == "copied", "second entry")?;
+    mut copied: Cursor = Cursor::empty();
+    expect_equal(check(reader.copy_data_to(&copied))?, 1000 as i64)?;
+    expect_true(copied.into_inner().as_slice() == sample(1000).as_slice(), "copied data")?;
+    expect_true(check(reader.next_entry())?.is_none(), "the end")?;
+    return expect_true(check(reader.next_entry())?.is_none(), "still the end");
+}
+
+![test]
+function unread_data_is_skipped() -> Result<(), TestError> {
+    mut headers: Array<Header> = Array::new();
+    headers.push(Header::file("a", 70000));
+    headers.push(Header::file("b", 3));
+    headers.push(Header::file("c", 513));
+    mut source: Cursor = Cursor::new(check(archive(&headers, Format::Pax))?);
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    expect_true(check(reader.next_entry())?.unwrap().path() == "a", "a")?;
+    mut partial: [u8; 10] = [0; 10];
+    reader.read(&partial)?;
+    expect_equal(reader.data_remaining(), 69990 as i64)?;
+    expect_true(check(reader.next_entry())?.unwrap().path() == "b", "b")?;
+    const c: Header = check(reader.next_entry())?.unwrap();
+    expect_true(c.path() == "c", "c")?;
+    expect_true(check(reader.read_data())?.as_slice() == sample(513).as_slice(), "c's data")?;
+    return expect_true(check(reader.next_entry())?.is_none(), "the end");
+}
+
+![test]
+function the_writer_checks_entry_sizes() -> Result<(), TestError> {
+    mut sink: Cursor = Cursor::empty();
+    mut writer: Writer<Cursor> = Writer::new(&sink);
+    check(writer.begin_entry(&Header::file("short", 10)))?;
+    writer.write(Str::new("12345").as_bytes())?;
+    match (writer.end_entry()) {
+        Result::Err(TarError::SizeMismatch(declared, written)) => {
+            expect_equal(declared, 10 as i64)?;
+            expect_equal(written, 5 as i64)?;
+        }
+        _ => { return expect_true(false, "a size mismatch"); }
+    }
+    writer.write(Str::new("67890").as_bytes())?;
+    match (writer.write(Str::new("!").as_bytes())) {
+        Result::Ok(_) => { return expect_true(false, "writing past the size fails"); }
+        Result::Err(error) => { expect_true(error.kind == IoErrorKind::InvalidInput, "as invalid input")?; }
+    }
+    check(writer.finish())?;
+    check(writer.finish())?;
+    return expect_true(writer.begin_entry(&Header::file("late", 0)).is_err(), "no entry after finishing");
+}
+
+![test]
+function the_archive_is_blocks_ending_in_two_zero_blocks() -> Result<(), TestError> {
+    mut headers: Array<Header> = Array::new();
+    headers.push(Header::file("a", 1));
+    const bytes: Array<u8> = check(archive(&headers, Format::Pax))?;
+    // A header, a block of data, and the marker.
+    expect_equal(bytes.length(), 4 * 512 as i64)?;
+    mut index: i64 = 1024;
+    while (index < bytes.length()) {
+        if (bytes[index] != 0) {
+            return expect_true(false, "the marker is zeros");
+        }
+        index++;
+    }
+    // The empty archive is the marker alone.
+    const none: Array<Header> = Array::new();
+    const empty: Array<u8> = check(archive(&none, Format::Pax))?;
+    expect_equal(empty.length(), 1024 as i64)?;
+    return expect_equal(check(headers_of(empty))?.length(), 0 as i64);
+}
+
+![test]
+function dropping_a_writer_finishes_the_archive() -> Result<(), TestError> {
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut writer: Writer<Cursor> = Writer::new(&sink);
+        check(writer.append(&Header::file("kept", 2), Str::new("ok").as_bytes()))?;
+    }
+    mut source: Cursor = Cursor::new(sink.into_inner());
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    expect_true(check(reader.next_entry())?.unwrap().path() == "kept", "the entry")?;
+    expect_true(check(reader.read_data())?.as_slice() == Str::new("ok").as_bytes(), "its data")?;
+    return expect_false(check(reader.next_entry())?.is_some(), "then the end");
+}

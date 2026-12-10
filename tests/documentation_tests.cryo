@@ -1,0 +1,163 @@
+![config(testing)]
+namespace documentation_tests;
+
+// The examples in the library's documentation, compiled and run, so a
+// change that breaks one is caught here.
+
+import Tar;
+import Tar::{ ExtractOptions, ExtractSummary, Header, Reader, SymlinkPolicy, TarError, Writer };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::io::cursor::{ Cursor };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, TarError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+// lib.cryo
+function pack(directory: Path, archive: Path) -> Result<(), TarError> {
+    mut file: File = File::create(archive)?;
+    mut writer: Writer<File> = Writer::new(&file);
+    writer.append_directory_all("package", directory)?;
+    return writer.finish();
+}
+
+function unpack(archive: Path, destination: Path) -> Result<(), TarError> {
+    mut file: File = File::open(archive)?;
+    Tar::extract(&file, destination, &ExtractOptions::new())?;
+    return Result::Ok(());
+}
+
+// error.cryo
+function names_in(archive: Array<u8>) -> Result<Option<Array<String>>, TarError> {
+    mut source: Cursor = Cursor::new(archive);
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    mut names: Array<String> = Array::new();
+    loop {
+        match (reader.next_entry()) {
+            Result::Ok(Option::Some(header)) => { names.push(String::from_str(header.path())); }
+            Result::Ok(Option::None) => { return Result::Ok(Option::Some(names)); }
+            Result::Err(error) => {
+                if (error.is_corrupt_input()) {
+                    return Result::Ok(Option::None);
+                }
+                return Result::Err(error);
+            }
+        }
+    }
+}
+
+// extract.cryo
+function unpack_upload(archive: Path, destination: Path) -> Result<ExtractSummary, TarError> {
+    mut file: File = File::open(archive)?;
+    mut options: ExtractOptions = ExtractOptions::new();
+    options = options.symlinks(SymlinkPolicy::Refuse).hard_links(false).max_total_size(100 * 1024 * 1024);
+    return Tar::extract(&file, destination, &options);
+}
+
+// header.cryo
+function script_header(length: i64) -> Header {
+    mut header: Header = Header::file("bin/install.sh", length);
+    header.set_mode(0o755);
+    header.set_modified_time(1700000000, 0);
+    return header;
+}
+
+// reader.cryo
+function read_member(path: Path, wanted: Str) -> Result<Option<Array<u8>>, TarError> {
+    mut file: File = File::open(path)?;
+    mut reader: Reader<File> = Reader::new(&file);
+    loop {
+        match (reader.next_entry()?) {
+            Option::Some(header) => {
+                if (header.is_file() && header.path() == wanted) {
+                    return Result::Ok(Option::Some(reader.read_data()?));
+                }
+            }
+            Option::None => { return Result::Ok(Option::None); }
+        }
+    }
+}
+
+// writer.cryo
+function archive_of(readme: Str) -> Result<Array<u8>, TarError> {
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut writer: Writer<Cursor> = Writer::new(&sink);
+        writer.append(&Header::directory("docs"), Str::new("").as_bytes())?;
+        writer.append(&Header::file("docs/README.md", 0), readme.as_bytes())?;
+        writer.finish()?;
+    }
+    return Result::Ok(sink.into_inner());
+}
+
+![test]
+function the_library_example_packs_and_unpacks() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const source: PathBuf = scratch.path().join("source");
+    Directory::create_all(source.join("lib").as_path())?;
+    File::write_text(source.join("lib/main.cryo").as_path(), "namespace Main;\n")?;
+    const archive: PathBuf = scratch.path().join("package.tar");
+    check(pack(source.as_path(), archive.as_path()))?;
+    const destination: PathBuf = scratch.path().join("out");
+    check(unpack(archive.as_path(), destination.as_path()))?;
+    return expect_true(File::read_text(destination.join("package/lib/main.cryo").as_path())? == "namespace Main;\n",
+                       "the file came back");
+}
+
+![test]
+function the_error_example_tells_corrupt_input_apart() -> Result<(), TestError> {
+    const names: Array<String> = check(names_in(check(archive_of("hello"))?))?.unwrap();
+    expect_equal(names.length(), 2 as i64)?;
+    expect_true(names[1] == "docs/README.md", "the file")?;
+    mut garbage: Array<u8> = Array::new();
+    garbage.resize(512, 7);
+    return expect_true(check(names_in(garbage))?.is_none(), "not an archive");
+}
+
+![test]
+function the_extract_example_refuses_links() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const archive: PathBuf = scratch.path().join("upload.tar");
+    {
+        mut file: File = File::create(archive.as_path())?;
+        mut writer: Writer<File> = Writer::new(&file);
+        check(writer.append(&Header::file("ok.txt", 0), Str::new("fine").as_bytes()))?;
+        check(writer.append(&Header::symlink("link", "ok.txt"), Str::new("").as_bytes()))?;
+        check(writer.finish())?;
+    }
+    match (unpack_upload(archive.as_path(), scratch.path().join("out").as_path())) {
+        Result::Err(TarError::Unsupported(path, _)) => { return expect_true(path == "link", "the link"); }
+        Result::Err(error) => { return Result::Err(TestError::failed(String::from(error).as_str())); }
+        Result::Ok(_) => { return expect_true(false, "the link is refused"); }
+    }
+}
+
+![test]
+function the_header_example_makes_a_script() -> Result<(), TestError> {
+    const header: Header = script_header(12);
+    expect_equal(header.mode(), 0o755 as u32)?;
+    expect_equal(header.size(), 12 as i64)?;
+    return expect_equal(header.modified_time(), 1700000000 as i64);
+}
+
+![test]
+function the_reader_example_finds_a_member() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const archive: PathBuf = scratch.path().join("docs.tar");
+    File::write_bytes(archive.as_path(), check(archive_of("read me"))?.as_slice())?;
+    const found: Array<u8> = check(read_member(archive.as_path(), "docs/README.md"))?.unwrap();
+    expect_true(found.as_slice() == Str::new("read me").as_bytes(), "its data")?;
+    return expect_false(check(read_member(archive.as_path(), "missing"))?.is_some(), "nothing for a missing name");
+}

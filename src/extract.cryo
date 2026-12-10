@@ -1,0 +1,821 @@
+///! Unpacking an archive into a directory, safely: `extract`,
+///! `extract_from`, and the `ExtractOptions` that govern them.
+///!
+///! An archive from outside the program decides every path it writes, so
+///! extraction checks each one before touching the disk. An entry is
+///! refused with `TarError::UnsafePath` when
+///!
+///! - its path is absolute, names a drive, or climbs out with `..`;
+///! - its path holds a backslash, a NUL byte, or (on Windows) a name
+///!   Windows reserves or cannot hold, such as `CON`, `a:b` or `name.`;
+///! - its path passes through a symbolic link, whether the archive made it
+///!   or it was already in the destination, so no entry is ever written
+///!   through a link;
+///! - it is a symbolic link whose target is absolute, or climbs out of the
+///!   destination, or climbs with `..` after naming a directory (which a
+///!   link in that directory could redirect);
+///! - it is a hard link to anything but a regular file the destination
+///!   already holds at a safe path.
+///!
+///! Symbolic links are made after every other entry, so nothing the
+///! archive holds is written through one, and a link's target can be
+///! checked against what was extracted. Nothing is ever replaced unless
+///! `ExtractOptions.replace` allows it, and a directory never is.
+///!
+///! ```cryo
+///! import Tar::{ ExtractOptions, ExtractSummary, SymlinkPolicy, TarError };
+///! import std::fs::file::{ File };
+///! import std::fs::path::{ Path };
+///!
+///! // Unpack an untrusted upload: no links at all, and at most 100 MiB.
+///! function unpack_upload(archive: Path, destination: Path) -> Result<ExtractSummary, TarError> {
+///!     mut file: File = File::open(archive)?;
+///!     mut options: ExtractOptions = ExtractOptions::new();
+///!     options = options.symlinks(SymlinkPolicy::Refuse).hard_links(false).max_total_size(100 * 1024 * 1024);
+///!     return Tar::extract(&file, destination, &options);
+///! }
+///! ```
+///!
+///! Extraction trusts the destination not to change under it while it
+///! runs: another process making a link in the destination at the same
+///! time could still redirect a write.
+
+namespace Tar::extract;
+
+import std::collections::array::{ Array };
+import std::collections::hashset::{ HashSet };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::option::{ Option };
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File, OpenOptions };
+import std::fs::metadata::{ Metadata };
+import std::fs::path::{ Path, PathBuf };
+import std::fmt::display::{ Debug, Formatter };
+import std::fmt::error::{ FormatError };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ Read };
+
+import Tar::error::{ TarError };
+import Tar::header::{ EntryType, Header };
+import Tar::platform;
+import Tar::reader::{ Reader };
+
+/// What extraction does with an archive's symbolic links.
+public type enum SymlinkPolicy with [Eq, Clone, Debug] {
+    /// Make a link whose target stays inside the destination, and refuse
+    /// the archive at any other (`TarError::UnsafePath`). The default.
+    Inside;
+    /// Leave every symbolic link out, counting it as skipped.
+    Skip;
+    /// Refuse the archive at its first symbolic link.
+    Refuse;
+}
+
+/// What extraction may do. `ExtractOptions::new()` makes symbolic links
+/// that stay inside the destination and hard links to files already
+/// extracted, replaces nothing, sets permissions and modification times
+/// from the archive, and sets no limits. Each setter returns the options,
+/// so they chain.
+public type struct ExtractOptions {
+    private symlink_policy: SymlinkPolicy;
+    private allow_hard_links: boolean;
+    private allow_replace: boolean;
+    private apply_permissions: boolean;
+    private apply_times: boolean;
+    private entry_limit: i64;
+    private entry_size_limit: i64;
+    private total_size_limit: i64;
+
+    /// The default options.
+    public static new() -> ExtractOptions {
+        return ExtractOptions {
+            symlink_policy: SymlinkPolicy::Inside,
+            allow_hard_links: true,
+            allow_replace: false,
+            apply_permissions: true,
+            apply_times: true,
+            entry_limit: -1,
+            entry_size_limit: -1,
+            total_size_limit: -1
+        };
+    }
+
+    /// What to do with symbolic links.
+    public symlinks(mut &this, policy: SymlinkPolicy) -> ExtractOptions {
+        this.symlink_policy = policy;
+        return this;
+    }
+
+    /// Whether to make hard links; when not, the archive is refused at its
+    /// first one (`TarError::Unsupported`).
+    public hard_links(mut &this, allow: boolean) -> ExtractOptions {
+        this.allow_hard_links = allow;
+        return this;
+    }
+
+    /// Whether an entry may replace a file or link already at its path.
+    /// A directory is never replaced, and an existing directory is reused
+    /// for a directory entry either way.
+    public replace(mut &this, allow: boolean) -> ExtractOptions {
+        this.allow_replace = allow;
+        return this;
+    }
+
+    /// Whether to give files and directories the archive's permission bits
+    /// (without the set-user-ID, set-group-ID and sticky bits). Windows has
+    /// no permission bits, and ignores this.
+    public permissions(mut &this, apply: boolean) -> ExtractOptions {
+        this.apply_permissions = apply;
+        return this;
+    }
+
+    /// Whether to give files, directories and links the archive's
+    /// modification times.
+    public modified_times(mut &this, apply: boolean) -> ExtractOptions {
+        this.apply_times = apply;
+        return this;
+    }
+
+    /// The most entries the archive may hold; more fail with
+    /// `TarError::LimitExceeded`. Negative for no limit.
+    public max_entries(mut &this, limit: i64) -> ExtractOptions {
+        this.entry_limit = limit;
+        return this;
+    }
+
+    /// The largest file the archive may hold, in bytes; a larger one fails
+    /// with `TarError::LimitExceeded` before anything of it is written.
+    /// Negative for no limit.
+    public max_entry_size(mut &this, limit: i64) -> ExtractOptions {
+        this.entry_size_limit = limit;
+        return this;
+    }
+
+    /// The most bytes of file data extraction may write; the file that
+    /// would pass it fails with `TarError::LimitExceeded` before anything
+    /// of it is written. Negative for no limit.
+    public max_total_size(mut &this, limit: i64) -> ExtractOptions {
+        this.total_size_limit = limit;
+        return this;
+    }
+
+    /// What is done with symbolic links.
+    public symlink_policy(&this) -> SymlinkPolicy {
+        return this.symlink_policy.clone();
+    }
+}
+
+/// What an extraction made.
+public type struct ExtractSummary {
+    /// Regular files written.
+    public files: i64;
+    /// Directories made or reused.
+    public directories: i64;
+    /// Symbolic links made.
+    public symlinks: i64;
+    /// Hard links made.
+    public hard_links: i64;
+    /// Entries left out: devices, pipes, volume labels, and symbolic links
+    /// under `SymlinkPolicy::Skip`.
+    public skipped: i64;
+    /// Bytes of file data written.
+    public bytes: i64;
+}
+
+implement trait Debug for struct ExtractSummary {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.debug_struct("ExtractSummary")
+            .field("files", &this.files)
+            .field("directories", &this.directories)
+            .field("symlinks", &this.symlinks)
+            .field("hard_links", &this.hard_links)
+            .field("skipped", &this.skipped)
+            .field("bytes", &this.bytes)
+            .finish();
+    }
+}
+
+/// Unpack the archive read from `source` into the directory
+/// `destination`, made if it is missing. The module's documentation says
+/// what is refused. On failure, what was extracted before it stays.
+public function extract<R>(source: mut &R, destination: Path, options: &ExtractOptions) -> Result<ExtractSummary, TarError>
+where R: Read {
+    mut reader: Reader<R> = Reader::new(source);
+    return extract_from(&reader, destination, options);
+}
+
+/// Unpack the rest of the archive `reader` reads into the directory
+/// `destination`, as `extract` does. For a reader whose metadata limit
+/// was set, or that was partly read already.
+public function extract_from<R>(reader: mut &Reader<R>, destination: Path, options: &ExtractOptions)
+-> Result<ExtractSummary, TarError>
+where R: Read {
+    Directory::create_all(destination)?;
+    mut state: Extraction = Extraction::new(destination, options);
+    mut count: i64 = 0;
+    loop {
+        const next: Option<Header> = reader.next_entry()?;
+        const header: Header = match (next) {
+            Option::Some(found) => { found }
+            Option::None => { break; }
+        };
+        count++;
+        if (options.entry_limit >= 0 && count > options.entry_limit) {
+            return Result::Err(TarError::LimitExceeded(String::from_str("entry count"), options.entry_limit));
+        }
+        const parts: Array<String> = entry_parts(&header)?;
+        if (header.is_sparse()) {
+            return Result::Err(TarError::Unsupported(String::from_str(header.path()),
+                String::from_str("sparse files are not extracted")));
+        }
+        match (header.entry_type()) {
+            EntryType::Directory => { state.directory(&header, &parts)?; }
+            EntryType::Regular => { state.file(&header, &parts, reader)?; }
+            EntryType::Contiguous => { state.file(&header, &parts, reader)?; }
+            EntryType::Symlink => { state.symlink(&header, &parts)?; }
+            EntryType::HardLink => { state.hard_link(&header, &parts)?; }
+            EntryType::CharacterDevice => { state.summary.skipped++; }
+            EntryType::BlockDevice => { state.summary.skipped++; }
+            EntryType::Fifo => { state.summary.skipped++; }
+            EntryType::Other(flag) => {
+                if (flag == 77) {
+                    return Result::Err(TarError::Unsupported(String::from_str(header.path()),
+                        String::from_str("multi-volume entries are not extracted")));
+                }
+                if (flag == 86) {
+                    // A GNU volume label: not a file.
+                    state.summary.skipped++;
+                } else if (flag == 68) {
+                    // A GNU dump directory: a directory, its listing ignored.
+                    state.directory(&header, &parts)?;
+                } else {
+                    // POSIX reads an unknown type as a regular file.
+                    state.file(&header, &parts, reader)?;
+                }
+            }
+        }
+    }
+    state.finish()?;
+    return Result::Ok(state.summary);
+}
+
+/// A directory's permissions and time, set once everything in it is.
+private type struct PendingDirectory {
+    public relative: String;
+    public mode: u32;
+    public seconds: i64;
+    public nanoseconds: u32;
+}
+
+/// A symbolic link, made once every other entry is.
+private type struct PendingLink {
+    public parts: Array<String>;
+    public target: String;
+    public seconds: i64;
+    public nanoseconds: u32;
+}
+
+/// The state of one extraction.
+private type struct Extraction {
+    private root: PathBuf;
+    private symlink_policy: SymlinkPolicy;
+    private allow_hard_links: boolean;
+    private allow_replace: boolean;
+    private apply_permissions: boolean;
+    private apply_times: boolean;
+    private entry_size_limit: i64;
+    private total_size_limit: i64;
+    /// Relative paths known to be real directories, not links.
+    private directories: HashSet<String>;
+    private pending_directories: Array<PendingDirectory>;
+    private pending_links: Array<PendingLink>;
+    public summary: ExtractSummary;
+
+    public static new(destination: Path, options: &ExtractOptions) -> Extraction {
+        return Extraction {
+            root: PathBuf::from(destination.as_str()),
+            symlink_policy: options.symlink_policy.clone(),
+            allow_hard_links: options.allow_hard_links,
+            allow_replace: options.allow_replace,
+            apply_permissions: options.apply_permissions,
+            apply_times: options.apply_times,
+            entry_size_limit: options.entry_size_limit,
+            total_size_limit: options.total_size_limit,
+            directories: HashSet::new(),
+            pending_directories: Array::new(),
+            pending_links: Array::new(),
+            summary: ExtractSummary { files: 0, directories: 0, symlinks: 0, hard_links: 0, skipped: 0, bytes: 0 }
+        };
+    }
+
+    /// Make (or reuse) the directory entry at `parts`.
+    public directory(mut &this, header: &Header, parts: &Array<String>) -> Result<(), TarError> {
+        if (parts.is_empty()) {
+            // The destination itself ("./").
+            return Result::Ok(());
+        }
+        this.ensure_parents(header, parts)?;
+        const relative: String = join(parts, parts.length());
+        const full: PathBuf = this.full_path(parts, parts.length());
+        match (full.symlink_metadata()) {
+            Result::Ok(existing) => {
+                if (existing.is_symlink()) {
+                    return Result::Err(unsafe_path(header, "a symbolic link is already at its path"));
+                }
+                if (!existing.is_directory()) {
+                    if (!this.allow_replace) {
+                        return Result::Err(TarError::AlreadyExists(String::from_str(header.path())));
+                    }
+                    File::remove(full.as_path())?;
+                    Directory::create(full.as_path())?;
+                }
+            }
+            Result::Err(error) => {
+                if (error.kind != IoErrorKind::NotFound) {
+                    return Result::Err(TarError::Io(error));
+                }
+                Directory::create(full.as_path())?;
+            }
+        }
+        this.directories.insert(relative.clone());
+        this.pending_directories.push(PendingDirectory {
+            relative: relative,
+            mode: header.mode() & 0o777,
+            seconds: header.modified_time(),
+            nanoseconds: header.modified_nanoseconds()
+        });
+        this.summary.directories++;
+        return Result::Ok(());
+    }
+
+    /// Write the regular file entry at `parts` from the data `reader` is
+    /// positioned at.
+    public file<R>(mut &this, header: &Header, parts: &Array<String>, reader: mut &Reader<R>) -> Result<(), TarError>
+    where R: Read {
+        if (parts.is_empty()) {
+            return Result::Err(unsafe_path(header, "a file cannot be the destination itself"));
+        }
+        const size: i64 = header.size();
+        if (this.entry_size_limit >= 0 && size > this.entry_size_limit) {
+            return Result::Err(TarError::LimitExceeded(String::from_str("entry size"), this.entry_size_limit));
+        }
+        if (this.total_size_limit >= 0 && this.summary.bytes + size > this.total_size_limit) {
+            return Result::Err(TarError::LimitExceeded(String::from_str("total size"), this.total_size_limit));
+        }
+        this.ensure_parents(header, parts)?;
+        const full: PathBuf = this.full_path(parts, parts.length());
+        this.clear_place(header, full.as_path())?;
+        {
+            mut options: OpenOptions = OpenOptions::new();
+            options = options.write(true).create_new(true);
+            mut file: File = options.open(full.as_path())?;
+            reader.copy_data_to(&file)?;
+        }
+        if (this.apply_permissions) {
+            platform::set_permissions(full.as_path(), header.mode() & 0o777)?;
+        }
+        if (this.apply_times) {
+            platform::set_modified_time(full.as_path(), header.modified_time(), header.modified_nanoseconds())?;
+        }
+        this.summary.files++;
+        this.summary.bytes = this.summary.bytes + size;
+        return Result::Ok(());
+    }
+
+    /// Check the symbolic link entry at `parts` and keep it to make last.
+    public symlink(mut &this, header: &Header, parts: &Array<String>) -> Result<(), TarError> {
+        if (this.symlink_policy == SymlinkPolicy::Skip) {
+            this.summary.skipped++;
+            return Result::Ok(());
+        }
+        if (this.symlink_policy == SymlinkPolicy::Refuse) {
+            return Result::Err(TarError::Unsupported(String::from_str(header.path()),
+                String::from_str("symbolic links are refused")));
+        }
+        if (parts.is_empty()) {
+            return Result::Err(unsafe_path(header, "a link cannot be the destination itself"));
+        }
+        check_link_target(header, parts.length() - 1)?;
+        this.ensure_parents(header, parts)?;
+        this.pending_links.push(PendingLink {
+            parts: parts.clone(),
+            target: String::from_str(header.link_target()),
+            seconds: header.modified_time(),
+            nanoseconds: header.modified_nanoseconds()
+        });
+        return Result::Ok(());
+    }
+
+    /// Make the hard link entry at `parts` to the file its target names.
+    public hard_link(mut &this, header: &Header, parts: &Array<String>) -> Result<(), TarError> {
+        if (!this.allow_hard_links) {
+            return Result::Err(TarError::Unsupported(String::from_str(header.path()),
+                String::from_str("hard links are refused")));
+        }
+        if (parts.is_empty()) {
+            return Result::Err(unsafe_path(header, "a link cannot be the destination itself"));
+        }
+        const target_parts: Array<String> = match (path_parts(header.link_target())) {
+            Result::Ok(found) => { found }
+            Result::Err(reason) => {
+                mut why: String = String::from_str("its target ");
+                why.append(reason.as_str());
+                return Result::Err(TarError::UnsafePath(String::from_str(header.path()), why));
+            }
+        };
+        if (target_parts.is_empty()) {
+            return Result::Err(unsafe_path(header, "its target is the destination itself"));
+        }
+        // The target's directories must be real ones, and the target a
+        // regular file: never a link, which would be copied to a place
+        // where its own target means something else.
+        this.verify_directories(header, &target_parts, target_parts.length() - 1)?;
+        const target: PathBuf = this.full_path(&target_parts, target_parts.length());
+        match (target.symlink_metadata()) {
+            Result::Ok(found) => {
+                if (!found.is_file()) {
+                    return Result::Err(unsafe_path(header, "its target is not a regular file"));
+                }
+            }
+            Result::Err(error) => {
+                if (error.kind == IoErrorKind::NotFound) {
+                    return Result::Err(unsafe_path(header, "its target was not extracted before it"));
+                }
+                return Result::Err(TarError::Io(error));
+            }
+        }
+        this.ensure_parents(header, parts)?;
+        const full: PathBuf = this.full_path(parts, parts.length());
+        this.clear_place(header, full.as_path())?;
+        File::hard_link(target.as_path(), full.as_path())?;
+        this.summary.hard_links++;
+        return Result::Ok(());
+    }
+
+    /// Make the symbolic links, then set the directories' permissions and
+    /// times, deepest first.
+    public finish(mut &this) -> Result<(), TarError> {
+        mut index: i64 = 0;
+        while (index < this.pending_links.length()) {
+            const link: PendingLink = this.pending_links[index].clone();
+            index++;
+            const full: PathBuf = this.full_path(&link.parts, link.parts.length());
+            const name: String = join(&link.parts, link.parts.length());
+            // The link's directories were checked when its entry was read,
+            // and nothing extracted since can have made them links.
+            match (full.symlink_metadata()) {
+                Result::Ok(existing) => {
+                    if (existing.is_directory() || !this.allow_replace) {
+                        return Result::Err(TarError::AlreadyExists(name));
+                    }
+                    File::remove(full.as_path())?;
+                }
+                Result::Err(error) => {
+                    if (error.kind != IoErrorKind::NotFound) {
+                        return Result::Err(TarError::Io(error));
+                    }
+                }
+            }
+            const resolved: PathBuf = this.resolve_target(&link);
+            platform::create_symlink(link.target.as_str(), full.as_path(), resolved.is_directory())?;
+            if (this.apply_times) {
+                // Not every filesystem keeps a link's own time; that is no
+                // failure.
+                match (platform::set_modified_time(full.as_path(), link.seconds, link.nanoseconds)) {
+                    Result::Ok(_) => { }
+                    Result::Err(_) => { }
+                }
+            }
+            this.summary.symlinks++;
+        }
+        mut position: i64 = this.pending_directories.length() - 1;
+        while (position >= 0) {
+            const pending: PendingDirectory = this.pending_directories[position].clone();
+            position--;
+            mut parts: Array<String> = Array::new();
+            for (part in pending.relative.split("/")) {
+                parts.push(String::from_str(part));
+            }
+            const full: PathBuf = this.full_path(&parts, parts.length());
+            if (this.apply_permissions) {
+                platform::set_permissions(full.as_path(), pending.mode)?;
+            }
+            if (this.apply_times) {
+                platform::set_modified_time(full.as_path(), pending.seconds, pending.nanoseconds)?;
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Make every missing directory above the entry at `parts`, and fail if
+    /// any of them is a link or not a directory.
+    private ensure_parents(mut &this, header: &Header, parts: &Array<String>) -> Result<(), TarError> {
+        mut depth: i64 = 1;
+        while (depth < parts.length()) {
+            const relative: String = join(parts, depth);
+            if (!this.directories.contains(relative.as_str())) {
+                const full: PathBuf = this.full_path(parts, depth);
+                match (full.symlink_metadata()) {
+                    Result::Ok(existing) => {
+                        if (existing.is_symlink()) {
+                            return Result::Err(unsafe_path(header, "its path passes through a symbolic link"));
+                        }
+                        if (!existing.is_directory()) {
+                            return Result::Err(unsafe_path(header, "its path passes through something not a directory"));
+                        }
+                    }
+                    Result::Err(error) => {
+                        if (error.kind != IoErrorKind::NotFound) {
+                            return Result::Err(TarError::Io(error));
+                        }
+                        Directory::create(full.as_path())?;
+                    }
+                }
+                this.directories.insert(relative);
+            }
+            depth++;
+        }
+        return Result::Ok(());
+    }
+
+    /// Fail unless the first `count` parts of `parts` are real directories
+    /// already, making none.
+    private verify_directories(mut &this, header: &Header, parts: &Array<String>, count: i64) -> Result<(), TarError> {
+        mut depth: i64 = 1;
+        while (depth <= count) {
+            const relative: String = join(parts, depth);
+            if (!this.directories.contains(relative.as_str())) {
+                const full: PathBuf = this.full_path(parts, depth);
+                match (full.symlink_metadata()) {
+                    Result::Ok(existing) => {
+                        if (existing.is_symlink() || !existing.is_directory()) {
+                            return Result::Err(unsafe_path(header, "its target's path passes through a symbolic link or a file"));
+                        }
+                    }
+                    Result::Err(error) => {
+                        if (error.kind == IoErrorKind::NotFound) {
+                            return Result::Err(unsafe_path(header, "its target was not extracted before it"));
+                        }
+                        return Result::Err(TarError::Io(error));
+                    }
+                }
+                this.directories.insert(relative);
+            }
+            depth++;
+        }
+        return Result::Ok(());
+    }
+
+    /// Make room for a new file or link at `full`: nothing may be there,
+    /// unless replacing is allowed and it is not a directory.
+    private clear_place(&this, header: &Header, full: Path) -> Result<(), TarError> {
+        match (full.symlink_metadata()) {
+            Result::Ok(existing) => {
+                if (existing.is_directory()) {
+                    return Result::Err(TarError::AlreadyExists(String::from_str(header.path())));
+                }
+                if (!this.allow_replace) {
+                    return Result::Err(TarError::AlreadyExists(String::from_str(header.path())));
+                }
+                remove_entry(full)?;
+            }
+            Result::Err(error) => {
+                if (error.kind != IoErrorKind::NotFound) {
+                    return Result::Err(TarError::Io(error));
+                }
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// The destination joined with the first `count` parts of `parts`, as
+    /// the operating system is given it.
+    private full_path(&this, parts: &Array<String>, count: i64) -> PathBuf {
+        mut full: PathBuf = PathBuf::from(this.root.as_path().as_str());
+        mut index: i64 = 0;
+        while (index < count) {
+            full.push(parts[index].as_str());
+            index++;
+        }
+        return platform::os_path(full.as_path());
+    }
+
+    /// Where `link`'s target lands: its directory, climbed and descended as
+    /// the checked target says.
+    private resolve_target(&this, link: &PendingLink) -> PathBuf {
+        mut parts: Array<String> = Array::new();
+        mut index: i64 = 0;
+        while (index < link.parts.length() - 1) {
+            parts.push(link.parts[index].clone());
+            index++;
+        }
+        for (part in link.target.split("/")) {
+            if (part == "..") {
+                parts.pop();
+            } else if (!part.is_empty() && part != ".") {
+                parts.push(String::from_str(part));
+            }
+        }
+        return this.full_path(&parts, parts.length());
+    }
+}
+
+implement trait Clone for struct PendingDirectory {
+    clone(&this) -> PendingDirectory {
+        return PendingDirectory {
+            relative: this.relative.clone(),
+            mode: this.mode,
+            seconds: this.seconds,
+            nanoseconds: this.nanoseconds
+        };
+    }
+}
+
+implement trait Clone for struct PendingLink {
+    clone(&this) -> PendingLink {
+        return PendingLink {
+            parts: this.parts.clone(),
+            target: this.target.clone(),
+            seconds: this.seconds,
+            nanoseconds: this.nanoseconds
+        };
+    }
+}
+
+/// Remove the file or link at `path`; on Windows a link to a directory is
+/// removed as a directory.
+private function remove_entry(path: Path) -> Result<(), IoError> {
+    match (File::remove(path)) {
+        Result::Ok(_) => { return Result::Ok(()); }
+        Result::Err(error) => {
+            match (Directory::remove(path)) {
+                Result::Ok(_) => { return Result::Ok(()); }
+                Result::Err(_) => { return Result::Err(error); }
+            }
+        }
+    }
+}
+
+/// The parts of `header`'s path, checked.
+private function entry_parts(header: &Header) -> Result<Array<String>, TarError> {
+    if (!header.has_utf8_names()) {
+        return Result::Err(unsafe_path(header, "its name is not UTF-8"));
+    }
+    return match (path_parts(header.path())) {
+        Result::Ok(parts) => { Result::Ok(parts) }
+        Result::Err(reason) => { Result::Err(TarError::UnsafePath(String::from_str(header.path()), reason)) }
+    };
+}
+
+/// The parts of an archive path, without `.` and empty ones, or why the
+/// path is refused.
+internal function path_parts(path: Str) -> Result<Array<String>, String> {
+    if (path.as_bytes().index_of(&(0 as u8)).is_some()) {
+        return Result::Err(String::from_str("holds a NUL byte"));
+    }
+    if (path.starts_with("/") || path.starts_with("\\")) {
+        return Result::Err(String::from_str("is an absolute path"));
+    }
+    if (names_drive(path)) {
+        return Result::Err(String::from_str("names a drive"));
+    }
+    mut parts: Array<String> = Array::new();
+    for (part in path.split("/")) {
+        if (part.is_empty() || part == ".") {
+            continue;
+        }
+        if (part == "..") {
+            return Result::Err(String::from_str("climbs out with .."));
+        }
+        match (part_problem(part)) {
+            Option::Some(reason) => { return Result::Err(String::from_str(reason)); }
+            Option::None => { }
+        }
+        parts.push(String::from_str(part));
+    }
+    return Result::Ok(parts);
+}
+
+/// Fail unless the symbolic link in `header`, in a directory `depth`
+/// levels below the destination, points inside the destination: a
+/// relative target that climbs with `..` only before it names anything,
+/// and no higher than the destination.
+private function check_link_target(header: &Header, depth: i64) -> Result<(), TarError> {
+    const target: Str = header.link_target();
+    if (target.is_empty()) {
+        return Result::Err(unsafe_path(header, "its target is empty"));
+    }
+    if (target.as_bytes().index_of(&(0 as u8)).is_some()) {
+        return Result::Err(unsafe_path(header, "its target holds a NUL byte"));
+    }
+    if (target.starts_with("/") || target.starts_with("\\") || names_drive(target)) {
+        return Result::Err(unsafe_path(header, "its target is an absolute path"));
+    }
+    mut level: i64 = depth;
+    mut descended: boolean = false;
+    for (part in target.split("/")) {
+        if (part.is_empty() || part == ".") {
+            continue;
+        }
+        if (part == "..") {
+            if (descended) {
+                return Result::Err(unsafe_path(header, "its target climbs with .. after naming a directory"));
+            }
+            level--;
+            if (level < 0) {
+                return Result::Err(unsafe_path(header, "its target is outside the destination"));
+            }
+            continue;
+        }
+        match (part_problem(part)) {
+            Option::Some(reason) => {
+                mut why: String = String::from_str("its target ");
+                why.append(reason);
+                return Result::Err(TarError::UnsafePath(String::from_str(header.path()), why));
+            }
+            Option::None => { }
+        }
+        descended = true;
+    }
+    return Result::Ok(());
+}
+
+/// Whether `path` begins with a drive letter and a colon, as `C:` does.
+private function names_drive(path: Str) -> boolean {
+    if (path.length() < 2) {
+        return false;
+    }
+    const first: u8 = path.as_bytes()[0];
+    const letter: boolean = (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
+    return letter && path.as_bytes()[1] == 58;
+}
+
+/// Why the single path part `part` cannot be extracted on this platform,
+/// or `None`.
+![target(unix)]
+private function part_problem(part: Str) -> Option<Str> {
+    if (part.contains("\\")) {
+        return Option::Some("holds a backslash");
+    }
+    return Option::None;
+}
+
+/// Why the single path part `part` cannot be extracted on this platform,
+/// or `None`: Windows refuses some characters and names, and a part with a
+/// colon would name a stream of a file instead.
+![target(windows)]
+private function part_problem(part: Str) -> Option<Str> {
+    if (part.contains("\\")) {
+        return Option::Some("holds a backslash");
+    }
+    for (byte in part.as_bytes().iter()) {
+        if (byte < 32 || byte == 58 || byte == 42 || byte == 63 || byte == 34 || byte == 60 || byte == 62
+                || byte == 124) {
+            return Option::Some("holds a character Windows does not allow in a name");
+        }
+    }
+    const last: u8 = part.as_bytes()[part.length() - 1];
+    if (last == 46 || last == 32) {
+        return Option::Some("ends in a dot or a space, which Windows drops");
+    }
+    // CON, PRN, AUX, NUL, COM1-9 and LPT1-9 name devices, with any
+    // extension.
+    mut stem: Str = part;
+    match (part.find(".")) {
+        Option::Some(dot) => { stem = part.byte_substring(0, dot); }
+        Option::None => { }
+    }
+    stem = stem.trim_end();
+    const upper: String = stem.to_ascii_uppercase();
+    const name: Str = upper.as_str();
+    if (name == "CON" || name == "PRN" || name == "AUX" || name == "NUL") {
+        return Option::Some("is a device name Windows reserves");
+    }
+    if (name.length() == 4 && (name.starts_with("COM") || name.starts_with("LPT"))) {
+        const digit: u8 = name.as_bytes()[3];
+        if (digit >= 49 && digit <= 57) {
+            return Option::Some("is a device name Windows reserves");
+        }
+    }
+    return Option::None;
+}
+
+/// The first `count` parts of `parts`, joined by `/`.
+private function join(parts: &Array<String>, count: i64) -> String {
+    mut text: String = String::new();
+    mut index: i64 = 0;
+    while (index < count) {
+        if (index > 0) {
+            text.append("/");
+        }
+        text.append(parts[index].as_str());
+        index++;
+    }
+    return text;
+}
+
+/// A `TarError::UnsafePath` for `header`'s entry, saying `reason`.
+private function unsafe_path(header: &Header, reason: Str) -> TarError {
+    return TarError::UnsafePath(String::from_str(header.path()), String::from_str(reason));
+}

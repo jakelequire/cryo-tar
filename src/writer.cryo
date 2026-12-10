@@ -1,0 +1,690 @@
+///! Writing an archive: `Writer`, which writes entries to any `Write`, and
+///! the `Format` it writes them in.
+///!
+///! An entry is a `Header` and its data. `append` writes both at once;
+///! `begin_entry` writes the header and leaves the data to be written
+///! through the writer itself, which is a `Write`, a buffer at a time.
+///! `append_file` and `append_directory_all` add what is on disk. `finish`
+///! ends the archive.
+///!
+///! ```cryo
+///! import Tar::{ Header, TarError, Writer };
+///! import std::collections::array::{ Array };
+///! import std::collections::str::{ Str };
+///! import std::io::cursor::{ Cursor };
+///!
+///! function archive_of(readme: Str) -> Result<Array<u8>, TarError> {
+///!     mut sink: Cursor = Cursor::empty();
+///!     {
+///!         mut writer: Writer<Cursor> = Writer::new(&sink);
+///!         writer.append(&Header::directory("docs"), Str::new("").as_bytes())?;
+///!         writer.append(&Header::file("docs/README.md", 0), readme.as_bytes())?;
+///!         writer.finish()?;
+///!     }
+///!     return Result::Ok(sink.into_inner());
+///! }
+///! ```
+///!
+///! A `Writer` over a `Zstd::Encoder` writes a `.tar.zst` archive the same
+///! way.
+
+namespace Tar::writer;
+
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::option::{ Option };
+import std::core::slice::{ Slice };
+import std::fmt::display::{ Debug };
+import std::fs::directory::{ Directory, DirectoryEntry };
+import std::fs::file::{ File };
+import std::fs::metadata::{ Metadata };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ Read, Write };
+
+import Tar::block;
+import Tar::block::{ BLOCK_SIZE };
+import Tar::error::{ TarError };
+import Tar::header::{ DEFAULT_DIRECTORY_MODE, DEFAULT_FILE_MODE, EntryType, Header, PaxRecord };
+import Tar::pax;
+import Tar::platform;
+
+/// The size of the buffer data is copied through.
+private const COPY_BUFFER_SIZE: i64 = 65536;
+
+/// How a writer encodes what a plain ustar header cannot hold.
+public type enum Format with [Eq, Clone, Debug] {
+    /// POSIX.1-2001: ustar headers, with a PAX extended header before any
+    /// entry whose path, link, owner names, sizes, IDs or times do not fit
+    /// them, or that is not ASCII, or that carries PAX records of its own.
+    /// Every current tar reads it. The default.
+    Pax;
+    /// GNU tar's format: long paths and link targets in GNU long-name
+    /// entries, large numbers in base-256. No PAX records, and owner names
+    /// of at most 32 bytes.
+    Gnu;
+    /// Plain POSIX ustar: anything that does not fit is an error
+    /// (`TarError::Unrepresentable`), so the archive reads the same in the
+    /// oldest readers.
+    Ustar;
+}
+
+/// A writer of a tar archive to `W`.
+///
+/// Like the standard library's buffered streams it borrows the writer
+/// under it, which must outlive it. The archive ends when `finish` is
+/// called, which reports any failure. Dropping a writer that was not
+/// finished finishes it, quietly, when no entry is half written; call
+/// `finish` to know the archive is whole.
+public type struct Writer<W> where W: Write {
+    private sink: mut &W;
+    private encoding: Format;
+    private remaining: i64;
+    private declared: i64;
+    private padding: i64;
+    private open: boolean;
+    private finished: boolean;
+    private reproducible: boolean;
+    private failure: Option<TarError>;
+
+    /// A writer of an archive in the PAX format, writing to `sink`.
+    public static new(sink: mut &W) -> Writer<W>
+    where W: Write {
+        return Writer::<W> {
+            sink: sink,
+            encoding: Format::Pax,
+            remaining: 0,
+            declared: 0,
+            padding: 0,
+            open: false,
+            finished: false,
+            reproducible: false,
+            failure: Option::None
+        };
+    }
+
+    /// Set the format of the entries written from now on.
+    public set_format(mut &this, format: Format) -> void {
+        this.encoding = format;
+    }
+
+    /// The format entries are written in.
+    public format(&this) -> Format {
+        return this.encoding.clone();
+    }
+
+    /// Whether `append_file` and `append_directory_all` record only what an
+    /// archive needs to be rebuilt byte for byte from the same files:
+    /// times are the epoch, owners are 0 with no names, and permissions are
+    /// `0o755` for directories and executable files, `0o777` for symbolic
+    /// links and `0o644` for the rest. Off by default. Headers passed to
+    /// `append` are written as they are.
+    public set_reproducible(mut &this, on: boolean) -> void {
+        this.reproducible = on;
+    }
+
+    /// Write `header`, then `data` as the entry's data. The size written
+    /// is `data`'s length, whatever `header` says; an entry with no data
+    /// (a directory, a link) takes an empty `data`.
+    public append(mut &this, header: &Header, data: &Slice<u8>) -> Result<(), TarError> {
+        mut sized: Header = header.clone();
+        if (sized.entry_type().has_data()) {
+            sized.set_size(data.length());
+        } else if (!data.is_empty()) {
+            return this.fail(TarError::SizeMismatch(0, data.length()));
+        }
+        this.begin_entry(&sized)?;
+        if (!data.is_empty()) {
+            this.put(data)?;
+        }
+        return this.end_entry();
+    }
+
+    /// Write `header`, then copy its `size` bytes of data from `source`.
+    /// A source that ends before then fails with `TarError::SizeMismatch`;
+    /// what it holds beyond is left unread.
+    public append_from<R>(mut &this, header: &Header, source: mut &R) -> Result<(), TarError>
+    where R: Read {
+        this.begin_entry(header)?;
+        mut buffer: Array<u8> = Array::new();
+        mut size: i64 = COPY_BUFFER_SIZE;
+        if (this.remaining < size) {
+            size = this.remaining;
+        }
+        buffer.resize(size, 0);
+        while (this.remaining > 0) {
+            mut chunk: i64 = buffer.length();
+            if (this.remaining < chunk) {
+                chunk = this.remaining;
+            }
+            mut count: i64 = 0;
+            match (source.read(buffer.as_mutable_slice().subslice_mutable(0, chunk))) {
+                Result::Ok(read) => { count = read; }
+                Result::Err(error) => {
+                    if (error.kind == IoErrorKind::Interrupted) {
+                        continue;
+                    }
+                    return this.fail(TarError::Io(error));
+                }
+            }
+            if (count == 0) {
+                return this.fail(TarError::SizeMismatch(this.declared, this.declared - this.remaining));
+            }
+            this.put(buffer.as_slice().subslice(0, count))?;
+        }
+        return this.end_entry();
+    }
+
+    /// Add the file, directory or symbolic link at `path` on disk as the
+    /// entry `name`, with its permissions and modification time (see
+    /// `set_reproducible`). A directory is added alone, without what it
+    /// holds; `append_directory_all` adds that too.
+    public append_file(mut &this, name: Str, path: Path) -> Result<(), TarError> {
+        const native: PathBuf = platform::os_path(path);
+        const metadata: Metadata = native.symlink_metadata()?;
+        if (metadata.is_symlink()) {
+            const target: String = platform::read_link(path)?;
+            mut header: Header = Header::symlink(name, target.as_str());
+            this.stamp(&header, &metadata, 0o777);
+            return this.append(&header, Slice::<u8>::from_raw(null, 0));
+        }
+        if (metadata.is_directory()) {
+            mut header: Header = Header::directory(name);
+            this.stamp(&header, &metadata, metadata.permissions());
+            return this.append(&header, Slice::<u8>::from_raw(null, 0));
+        }
+        if (!metadata.is_file()) {
+            mut reason: String = String::from_str("it is not a file, a directory or a symbolic link: ");
+            reason.append(path.as_str());
+            return this.fail(TarError::Unsupported(String::from_str(name), reason));
+        }
+        mut file: File = File::open(native.as_path())?;
+        mut header: Header = Header::file(name, metadata.length());
+        this.stamp(&header, &metadata, metadata.permissions());
+        return this.append_from(&header, &file);
+    }
+
+    /// Add the directory at `path` on disk and everything in it, under the
+    /// entry `name` (an empty `name` adds what it holds at the top of the
+    /// archive, without an entry for the directory itself). Entries are
+    /// added in byte order of their names, each directory before what it
+    /// holds, so the same tree always makes the same archive. Symbolic
+    /// links are stored as links, not followed; devices, pipes and sockets
+    /// are left out. A `path` that is not a directory is added alone, as
+    /// `append_file` would, and a symbolic link to a directory is stored as
+    /// a link.
+    public append_directory_all(mut &this, name: Str, path: Path) -> Result<(), TarError> {
+        mut prefix: String = String::from_str(name);
+        while (prefix.ends_with("/")) {
+            prefix.truncate(prefix.length() - 1);
+        }
+        const metadata: Metadata = platform::os_path(path).symlink_metadata()?;
+        if (!prefix.is_empty()) {
+            this.append_file(prefix.as_str(), path)?;
+            if (!metadata.is_directory()) {
+                return Result::Ok(());
+            }
+        } else if (!metadata.is_directory()) {
+            mut reason: String = String::from_str("it is not a directory: ");
+            reason.append(path.as_str());
+            return this.fail(TarError::Unsupported(String::from_str(name), reason));
+        }
+        return this.append_children(prefix.as_str(), path);
+    }
+
+    /// Write `header` and open its entry, whose `size` bytes of data are
+    /// then written through the writer's `Write`. The entry is closed by
+    /// the next `begin_entry`, `append` or `finish`, or by `end_entry`.
+    public begin_entry(mut &this, header: &Header) -> Result<(), TarError> {
+        if (this.finished) {
+            return this.fail(TarError::InvalidState(String::from_str("add an entry after finishing")));
+        }
+        if (this.open) {
+            this.end_entry()?;
+        }
+        mut size: i64 = header.size();
+        if (!header.entry_type().has_data()) {
+            size = 0;
+        }
+        if (size < 0) {
+            return this.fail(TarError::Unrepresentable(String::from_str("size"), String::from_str("it is negative")));
+        }
+        this.write_header(header, size)?;
+        this.remaining = size;
+        this.declared = size;
+        this.padding = block::padding_for(size);
+        this.open = true;
+        return Result::Ok(());
+    }
+
+    /// Close the open entry: fail with `TarError::SizeMismatch` unless all
+    /// its data was written, and pad it to a whole block.
+    public end_entry(mut &this) -> Result<(), TarError> {
+        if (!this.open) {
+            return Result::Ok(());
+        }
+        if (this.remaining != 0) {
+            return this.fail(TarError::SizeMismatch(this.declared, this.declared - this.remaining));
+        }
+        this.open = false;
+        if (this.padding > 0) {
+            mut zeros: Array<u8> = Array::new();
+            zeros.resize(this.padding, 0);
+            this.padding = 0;
+            this.sink.write(zeros.as_slice())?;
+        }
+        return Result::Ok(());
+    }
+
+    /// Close the open entry, write the end-of-archive marker and flush the
+    /// writer under it. Calling it again does nothing.
+    public finish(mut &this) -> Result<(), TarError> {
+        if (this.finished) {
+            return Result::Ok(());
+        }
+        this.end_entry()?;
+        mut marker: Array<u8> = Array::new();
+        marker.resize(2 * BLOCK_SIZE, 0);
+        this.finished = true;
+        this.sink.write(marker.as_slice())?;
+        this.sink.flush()?;
+        return Result::Ok(());
+    }
+
+    /// The number of bytes of the open entry's data still to be written.
+    public data_remaining(&this) -> i64 {
+        return this.remaining;
+    }
+
+    /// The failure behind the last `IoError` the `Write` trait returned,
+    /// which says more than its `IoErrorKind`.
+    public last_error(&this) -> Option<TarError> {
+        return this.failure.clone();
+    }
+
+    /// The writer the archive is written to.
+    public get_reference(&this) -> &W {
+        return &*this.sink;
+    }
+
+    /// Add what the directory at `path` holds, under `prefix`.
+    private append_children(mut &this, prefix: Str, path: Path) -> Result<(), TarError> {
+        mut names: Array<String> = Array::new();
+        for (entry in Directory::entries(platform::os_directory(path).as_path())?) {
+            const child: Str = entry.name();
+            if (child != "." && child != "..") {
+                names.push(String::from_str(child));
+            }
+        }
+        names.sort();
+        for (child in names.iterate_references()) {
+            const child_path: PathBuf = path.join(child.as_str());
+            mut entry_name: String = String::new();
+            if (!prefix.is_empty()) {
+                entry_name.append(prefix);
+                entry_name.append("/");
+            }
+            entry_name.append(child.as_str());
+            const metadata: Metadata = platform::os_path(child_path.as_path()).symlink_metadata()?;
+            if (metadata.is_directory()) {
+                this.append_file(entry_name.as_str(), child_path.as_path())?;
+                this.append_children(entry_name.as_str(), child_path.as_path())?;
+            } else if (metadata.is_file() || metadata.is_symlink()) {
+                this.append_file(entry_name.as_str(), child_path.as_path())?;
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Give `header` what `metadata` says of the file (or, writing
+    /// reproducibly, the fixed values), with permissions `mode`.
+    private stamp(&this, header: mut &Header, metadata: &Metadata, mode: u32) -> void {
+        if (this.reproducible) {
+            if (header.is_symlink()) {
+                header.set_mode(0o777);
+            } else if (header.is_file() && (mode & 0o111) == 0) {
+                header.set_mode(DEFAULT_FILE_MODE);
+            } else {
+                header.set_mode(DEFAULT_DIRECTORY_MODE);
+            }
+            return;
+        }
+        header.set_mode(mode);
+        header.set_modified_time(metadata.modified_seconds(), 0);
+    }
+
+    /// Write `bytes` of the open entry's data.
+    private put(mut &this, bytes: &Slice<u8>) -> Result<(), TarError> {
+        if (!this.open) {
+            return this.fail(TarError::InvalidState(String::from_str("write data with no entry open")));
+        }
+        if (bytes.length() > this.remaining) {
+            return this.fail(TarError::SizeMismatch(this.declared, this.declared - this.remaining + bytes.length()));
+        }
+        this.sink.write(bytes)?;
+        this.remaining = this.remaining - bytes.length();
+        return Result::Ok(());
+    }
+
+    /// Write the blocks that introduce an entry: any PAX extended header or
+    /// GNU long names it needs, then its own header block.
+    private write_header(mut &this, header: &Header, size: i64) -> Result<(), TarError> {
+        const format: Format = this.encoding.clone();
+        mut records: Array<PaxRecord> = Array::new();
+        mut main: Array<u8> = block::zero_block();
+
+        // The path, with a directory's trailing slash.
+        mut path: String = String::from_str(header.path());
+        if (header.is_directory() && !path.ends_with("/")) {
+            path.append("/");
+        }
+        if (path.is_empty()) {
+            return this.fail(TarError::Unrepresentable(String::from_str("path"), String::from_str("it is empty")));
+        }
+        if (path.as_bytes().index_of(&(0 as u8)).is_some()) {
+            return this.fail(TarError::Unrepresentable(String::from_str("path"), String::from_str("it holds a NUL byte")));
+        }
+        const split: Option<(i64, i64)> = split_path(path.as_bytes());
+        const ascii_path: boolean = is_ascii(path.as_bytes());
+        if (format == Format::Gnu) {
+            if (path.length() > block::NAME_LENGTH) {
+                this.write_long_name(76, path.as_bytes())?;
+                block::put_text(&main, block::NAME_OFFSET, path.as_bytes().subslice(0, block::NAME_LENGTH));
+            } else {
+                block::put_text(&main, block::NAME_OFFSET, path.as_bytes());
+            }
+        } else {
+            match (split) {
+                Option::Some(cut) => {
+                    if (format == Format::Pax && !ascii_path) {
+                        records.push(PaxRecord::new("path", path.as_str()));
+                    }
+                    if (cut.0 > 0) {
+                        block::put_text(&main, block::PREFIX_OFFSET, path.as_bytes().subslice(0, cut.0));
+                    }
+                    block::put_text(&main, block::NAME_OFFSET, path.as_bytes().subslice(cut.1, path.length()));
+                }
+                Option::None => {
+                    if (format == Format::Ustar) {
+                        return this.fail(TarError::Unrepresentable(String::from_str("path"),
+                            String::from_str("it is too long for a ustar header")));
+                    }
+                    records.push(PaxRecord::new("path", path.as_str()));
+                    block::put_text(&main, block::NAME_OFFSET, fallback_name(path.as_bytes()).as_slice());
+                }
+            }
+        }
+
+        // The link target.
+        const link: Str = header.link_target();
+        if (link.as_bytes().index_of(&(0 as u8)).is_some()) {
+            return this.fail(TarError::Unrepresentable(String::from_str("link target"), String::from_str("it holds a NUL byte")));
+        }
+        if (link.length() > block::LINK_LENGTH) {
+            if (format == Format::Ustar) {
+                return this.fail(TarError::Unrepresentable(String::from_str("link target"),
+                    String::from_str("it is too long for a ustar header")));
+            }
+            if (format == Format::Gnu) {
+                this.write_long_name(75, link.as_bytes())?;
+            } else {
+                records.push(PaxRecord::new("linkpath", link));
+            }
+            block::put_text(&main, block::LINK_OFFSET, link.as_bytes().subslice(0, block::LINK_LENGTH));
+        } else {
+            if (format == Format::Pax && !is_ascii(link.as_bytes())) {
+                records.push(PaxRecord::new("linkpath", link));
+            }
+            block::put_text(&main, block::LINK_OFFSET, link.as_bytes());
+        }
+
+        // The numbers.
+        block::put_octal(&main, block::MODE_OFFSET, block::ID_LENGTH, (header.mode() & 0o7777) as i64);
+        this.put_number(&main, &records, format.clone(), block::UID_OFFSET, block::ID_LENGTH, "uid", header.uid() as i64)?;
+        this.put_number(&main, &records, format.clone(), block::GID_OFFSET, block::ID_LENGTH, "gid", header.gid() as i64)?;
+        this.put_number(&main, &records, format.clone(), block::SIZE_OFFSET, 12, "size", size)?;
+        const seconds: i64 = header.modified_time();
+        if (format == Format::Pax && header.modified_nanoseconds() != 0) {
+            records.push(PaxRecord::new("mtime", pax::format_time(seconds, header.modified_nanoseconds()).as_str()));
+            if (block::fits_octal(seconds, block::TIME_LENGTH)) {
+                block::put_octal(&main, block::MTIME_OFFSET, block::TIME_LENGTH, seconds);
+            } else {
+                block::put_octal(&main, block::MTIME_OFFSET, block::TIME_LENGTH, 0);
+            }
+        } else {
+            this.put_number(&main, &records, format.clone(), block::MTIME_OFFSET, block::TIME_LENGTH, "mtime", seconds)?;
+        }
+        if (header.entry_type() == EntryType::CharacterDevice || header.entry_type() == EntryType::BlockDevice) {
+            this.put_number(&main, &records, format.clone(), block::MAJOR_OFFSET, block::ID_LENGTH, "devmajor",
+                            header.device_major() as i64)?;
+            this.put_number(&main, &records, format.clone(), block::MINOR_OFFSET, block::ID_LENGTH, "devminor",
+                            header.device_minor() as i64)?;
+        } else {
+            block::put_octal(&main, block::MAJOR_OFFSET, block::ID_LENGTH, 0);
+            block::put_octal(&main, block::MINOR_OFFSET, block::ID_LENGTH, 0);
+        }
+
+        // The owner names.
+        this.put_owner(&main, &records, format.clone(), block::USER_NAME_OFFSET, "uname", header.user_name())?;
+        this.put_owner(&main, &records, format.clone(), block::GROUP_NAME_OFFSET, "gname", header.group_name())?;
+
+        // The entry's own records.
+        if (!header.extensions().is_empty()) {
+            if (format != Format::Pax) {
+                return this.fail(TarError::Unrepresentable(String::from_str("PAX records"),
+                    String::from_str("only the PAX format stores them")));
+            }
+            for (record in header.extensions().iterate_references()) {
+                records.push(record.clone());
+            }
+        }
+
+        main[block::TYPE_OFFSET] = header.entry_type().flag();
+        put_magic(&main, format.clone());
+        block::seal(&main);
+
+        if (!records.is_empty()) {
+            this.write_pax(path.as_bytes(), &records, seconds)?;
+        }
+        this.sink.write(main.as_slice())?;
+        return Result::Ok(());
+    }
+
+    /// Write `value` into a numeric field: octal when it fits, otherwise a
+    /// PAX record (PAX), base-256 (GNU) or an error (ustar).
+    private put_number(mut &this, block: mut &Array<u8>, records: mut &Array<PaxRecord>, format: Format, offset: i64,
+                       length: i64, key: Str, value: i64) -> Result<(), TarError> {
+        if (block::put_octal(block, offset, length, value)) {
+            return Result::Ok(());
+        }
+        if (format == Format::Gnu) {
+            block::put_base256(block, offset, length, value);
+            return Result::Ok(());
+        }
+        if (format == Format::Pax && key != "devmajor" && key != "devminor") {
+            records.push(PaxRecord::new(key, String::from(value).as_str()));
+            block::put_octal(block, offset, length, 0);
+            return Result::Ok(());
+        }
+        mut reason: String = String::from_str("the value ");
+        reason.append(value);
+        reason.append(" does not fit its field");
+        return this.fail(TarError::Unrepresentable(String::from_str(key), reason));
+    }
+
+    /// Write an owner name: into its field when it fits and is ASCII,
+    /// otherwise a PAX record (PAX) or an error.
+    private put_owner(mut &this, block: mut &Array<u8>, records: mut &Array<PaxRecord>, format: Format, offset: i64,
+                      key: Str, name: Str) -> Result<(), TarError> {
+        const fits: boolean = name.length() <= block::OWNER_NAME_LENGTH;
+        if (format == Format::Pax && (!fits || !is_ascii(name.as_bytes()))) {
+            records.push(PaxRecord::new(key, name));
+            return Result::Ok(());
+        }
+        if (!fits) {
+            return this.fail(TarError::Unrepresentable(String::from_str(key),
+                String::from_str("it is longer than 32 bytes")));
+        }
+        block::put_text(block, offset, name.as_bytes());
+        return Result::Ok(());
+    }
+
+    /// Write a PAX extended header holding `records`, for the entry at
+    /// `path` modified at `seconds`.
+    private write_pax(mut &this, path: &Slice<u8>, records: &Array<PaxRecord>, seconds: i64) -> Result<(), TarError> {
+        const data: Array<u8> = pax::format_records(records);
+        mut header: Array<u8> = block::zero_block();
+        mut name: Array<u8> = Array::new();
+        name.append(Str::new("PaxHeaders/").as_bytes());
+        name.append(fallback_name(path).as_slice());
+        if (name.length() > block::NAME_LENGTH) {
+            name.truncate(block::NAME_LENGTH);
+        }
+        block::put_text(&header, block::NAME_OFFSET, name.as_slice());
+        block::put_octal(&header, block::MODE_OFFSET, block::ID_LENGTH, 0o644);
+        block::put_octal(&header, block::UID_OFFSET, block::ID_LENGTH, 0);
+        block::put_octal(&header, block::GID_OFFSET, block::ID_LENGTH, 0);
+        if (!block::put_octal(&header, block::SIZE_OFFSET, 12, data.length())) {
+            return this.fail(TarError::Unrepresentable(String::from_str("PAX records"), String::from_str("they are too large")));
+        }
+        if (!block::put_octal(&header, block::MTIME_OFFSET, block::TIME_LENGTH, seconds)) {
+            block::put_octal(&header, block::MTIME_OFFSET, block::TIME_LENGTH, 0);
+        }
+        header[block::TYPE_OFFSET] = 120;
+        put_magic(&header, Format::Pax);
+        block::seal(&header);
+        this.sink.write(header.as_slice())?;
+        this.sink.write(data.as_slice())?;
+        const pad: i64 = block::padding_for(data.length());
+        if (pad > 0) {
+            mut zeros: Array<u8> = Array::new();
+            zeros.resize(pad, 0);
+            this.sink.write(zeros.as_slice())?;
+        }
+        return Result::Ok(());
+    }
+
+    /// Write a GNU long-name entry of type `flag` (`'L'` for a path, `'K'`
+    /// for a link target) holding `name`.
+    private write_long_name(mut &this, flag: u8, name: &Slice<u8>) -> Result<(), TarError> {
+        mut data: Array<u8> = Array::new();
+        data.append(name);
+        data.push(0);
+        mut header: Array<u8> = block::zero_block();
+        block::put_text(&header, block::NAME_OFFSET, Str::new("././@LongLink").as_bytes());
+        block::put_octal(&header, block::MODE_OFFSET, block::ID_LENGTH, 0o644);
+        block::put_octal(&header, block::UID_OFFSET, block::ID_LENGTH, 0);
+        block::put_octal(&header, block::GID_OFFSET, block::ID_LENGTH, 0);
+        block::put_octal(&header, block::SIZE_OFFSET, 12, data.length());
+        block::put_octal(&header, block::MTIME_OFFSET, block::TIME_LENGTH, 0);
+        header[block::TYPE_OFFSET] = flag;
+        put_magic(&header, Format::Gnu);
+        block::seal(&header);
+        this.sink.write(header.as_slice())?;
+        this.sink.write(data.as_slice())?;
+        const pad: i64 = block::padding_for(data.length());
+        if (pad > 0) {
+            mut zeros: Array<u8> = Array::new();
+            zeros.resize(pad, 0);
+            this.sink.write(zeros.as_slice())?;
+        }
+        return Result::Ok(());
+    }
+
+    /// Record `error` as the last failure and return it.
+    private fail<T>(mut &this, error: TarError) -> Result<T, TarError> {
+        this.failure = Option::Some(error.clone());
+        return Result::Err(error);
+    }
+}
+
+/// The open entry's data, written through the standard `Write` trait.
+/// Writing more than the entry's size fails with `InvalidInput`.
+implement<W> trait Write for struct Writer<W>
+where W: Write {
+    write_some(mut &this, bytes: &Slice<u8>) -> Result<i64, IoError> {
+        match (this.put(bytes)) {
+            Result::Ok(_) => { return Result::Ok(bytes.length()); }
+            Result::Err(error) => { return Result::Err(error.to_io_error()); }
+        }
+    }
+
+    flush(mut &this) -> Result<(), IoError> {
+        return this.sink.flush();
+    }
+}
+
+implement<W> trait Drop for struct Writer<W> {
+    drop(mut &this) -> void {
+        if (!this.finished && !this.open) {
+            match (this.finish()) {
+                Result::Ok(_) => { }
+                Result::Err(_) => { }
+            }
+        }
+    }
+}
+
+/// Where to cut `path` into a ustar prefix and name: the prefix's length
+/// (0 for none) and the name's start. `None` when it cannot be cut so the
+/// prefix fits 155 bytes and the name 100.
+private function split_path(path: &Slice<u8>) -> Option<(i64, i64)> {
+    const length: i64 = path.length();
+    if (length <= block::NAME_LENGTH) {
+        return Option::Some((0 as i64, 0 as i64));
+    }
+    // The name may not be empty, so a slash ending the path cannot cut it.
+    mut index: i64 = length - block::NAME_LENGTH - 1;
+    if (index < 1) {
+        index = 1;
+    }
+    while (index <= block::PREFIX_LENGTH && index < length - 1) {
+        if (path[index] == 47) {
+            return Option::Some((index, index + 1));
+        }
+        index++;
+    }
+    return Option::None;
+}
+
+/// Whether every byte of `bytes` is ASCII.
+private function is_ascii(bytes: &Slice<u8>) -> boolean {
+    for (byte in bytes.iter()) {
+        if (byte >= 128) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// A name for a header field that cannot hold the real one, which a PAX
+/// record carries instead: the path's ASCII bytes, at most 100 of them.
+private function fallback_name(path: &Slice<u8>) -> Array<u8> {
+    mut name: Array<u8> = Array::new();
+    for (byte in path.iter()) {
+        if (name.length() == block::NAME_LENGTH) {
+            break;
+        }
+        if (byte < 128 && byte != 0) {
+            name.push(byte);
+        } else {
+            name.push(95);
+        }
+    }
+    return name;
+}
+
+/// Write the magic and version of `format` into `block`.
+private function put_magic(block: mut &Array<u8>, format: Format) -> void {
+    block::put_text(block, block::MAGIC_OFFSET, Str::new("ustar").as_bytes());
+    if (format == Format::Gnu) {
+        block[262] = 32;
+        block[263] = 32;
+        block[264] = 0;
+    } else {
+        block[262] = 0;
+        block[263] = 48;
+        block[264] = 48;
+    }
+}

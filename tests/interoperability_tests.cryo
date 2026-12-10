@@ -1,0 +1,223 @@
+![config(testing)]
+namespace interoperability_tests;
+
+// Archives written by other tools: GNU tar 1.35 in each of its formats
+// (`tests/data/gnu-tar`, made by `make-archives.sh` there) and bsdtar 3.8
+// (libarchive, the `tar` of Windows and the BSDs, in `tests/data/bsdtar`).
+
+import Tar;
+import Tar::{ EntryType, ExtractOptions, ExtractSummary, Header, Reader, SymlinkPolicy, TarError };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::io::cursor::{ Cursor };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, TarError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// One entry read from an archive: its header and its data.
+type struct Member {
+    public header: Header;
+    public data: Array<u8>;
+}
+
+/// Every entry of the archive in the file `name`.
+function members(name: Str) -> Result<Array<Member>, TestError> {
+    mut source: Cursor = Cursor::new(File::read_bytes(Path::from(name))?);
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    mut found: Array<Member> = Array::new();
+    loop {
+        match (check(reader.next_entry())?) {
+            Option::Some(header) => {
+                const data: Array<u8> = check(reader.read_data())?;
+                found.push(Member { header: header, data: data });
+            }
+            Option::None => { return Result::Ok(found); }
+        }
+    }
+}
+
+/// The member at `path`, failing the test when there is none.
+function member(all: &Array<Member>, path: Str) -> Result<&Member, TestError> {
+    for (candidate in all.iterate_references()) {
+        if (candidate.header.path() == path) {
+            return Result::Ok(candidate);
+        }
+    }
+    mut message: String = String::from_str("no entry ");
+    message.append(path);
+    return Result::Err(TestError::failed(message.as_str()));
+}
+
+/// An absolute `path` in the form its operating system takes a long one
+/// in: on Windows, the verbatim form.
+![target(windows)]
+function long_form(path: Path) -> PathBuf {
+    mut text: String = String::from_str("\\\\?\\");
+    text.append(path.normalize().as_path().as_str());
+    return PathBuf::from(text.as_str());
+}
+
+/// An absolute `path` in the form its operating system takes a long one
+/// in: on Unix, `path`.
+![target(unix)]
+function long_form(path: Path) -> PathBuf {
+    return PathBuf::from(path.as_str());
+}
+
+/// The deep file's path in the GNU tar archives.
+function deep_path() -> String {
+    mut path: String = String::from_str("tree/sub/deeper/");
+    for (letter in ["a", "b", "c", "d", "e"]) {
+        path.append(Str::new(letter).repeat(50));
+        path.append("/");
+    }
+    path.append("a-file-with-a-rather-long-name-that-does-not-fit-the-ustar-name-field-on-its-own-0123456789.txt");
+    return path;
+}
+
+/// Check the tree every full GNU tar archive holds.
+function check_gnu_tree(name: Str) -> Result<(), TestError> {
+    const all: Array<Member> = members(name)?;
+    expect_equal(all.length(), 16 as i64)?;
+    const root: &Member = member(&all, "tree/")?;
+    expect_true(root.header.is_directory(), "a directory")?;
+    expect_equal(root.header.mode(), 0o755 as u32)?;
+    expect_equal(root.header.modified_time(), 1700000000 as i64)?;
+    expect_equal(root.header.uid(), 0 as u64)?;
+
+    const hello: &Member = member(&all, "tree/hello.txt")?;
+    expect_true(hello.data.as_slice() == Str::new("hello, tar\n").as_bytes(), "hello's data")?;
+    expect_equal(hello.header.mode(), 0o644 as u32)?;
+    expect_equal(member(&all, "tree/run.sh")?.header.mode(), 0o755 as u32)?;
+    expect_equal(member(&all, "tree/empty")?.header.size(), 0 as i64)?;
+
+    const big: &Member = member(&all, "tree/sub/big.bin")?;
+    expect_equal(big.data.length(), 70000 as i64)?;
+    expect_true(big.data[0] == 122 && big.data[69999] == 122, "big's data")?;
+
+    const accented: &Member = member(&all, "tree/sub/café.txt")?;
+    expect_true(accented.header.has_utf8_names(), "a UTF-8 name")?;
+    expect_true(accented.data.as_slice() == Str::new("café\n").as_bytes(), "its data")?;
+
+    const deep: &Member = member(&all, deep_path().as_str())?;
+    expect_true(deep.data.as_slice() == Str::new("deep\n").as_bytes(), "the deep file's data")?;
+
+    const hard: &Member = member(&all, "tree/sub/hard-hello")?;
+    expect_true(hard.header.entry_type() == EntryType::HardLink, "a hard link")?;
+    expect_true(hard.header.link_target() == "tree/hello.txt", "to hello")?;
+    expect_equal(hard.header.size(), 0 as i64)?;
+
+    const link: &Member = member(&all, "tree/sub/link-to-hello")?;
+    expect_true(link.header.is_symlink(), "a symbolic link")?;
+    expect_true(link.header.link_target() == "../hello.txt", "to hello")?;
+    return Result::Ok(());
+}
+
+![test]
+function reads_gnu_tar_s_gnu_format() -> Result<(), TestError> {
+    return check_gnu_tree("tests/data/gnu-tar/gnu.tar");
+}
+
+![test]
+function reads_gnu_tar_s_old_gnu_format() -> Result<(), TestError> {
+    return check_gnu_tree("tests/data/gnu-tar/oldgnu.tar");
+}
+
+![test]
+function reads_gnu_tar_s_pax_format() -> Result<(), TestError> {
+    check_gnu_tree("tests/data/gnu-tar/pax.tar")?;
+    // GNU tar's PAX headers carry the long path, not an extension.
+    const all: Array<Member> = members("tests/data/gnu-tar/pax.tar")?;
+    return expect_true(member(&all, deep_path().as_str())?.header.extension("path").is_none(), "path applied");
+}
+
+![test]
+function reads_ustar_and_v7() -> Result<(), TestError> {
+    for (name in ["tests/data/gnu-tar/ustar.tar", "tests/data/gnu-tar/v7.tar"]) {
+        const all: Array<Member> = members(name)?;
+        expect_equal(all.length(), 4 as i64)?;
+        expect_true(member(&all, "short/")?.header.is_directory(), "a directory")?;
+        expect_true(member(&all, "short/dir/")?.header.is_directory(), "a nested directory")?;
+        expect_true(member(&all, "short/hello.txt")?.data.as_slice() == Str::new("hello, tar\n").as_bytes(), "hello")?;
+        const file: &Member = member(&all, "short/dir/file.txt")?;
+        expect_true(file.data.as_slice() == Str::new("in a directory\n").as_bytes(), "the nested file")?;
+        expect_equal(file.header.modified_time(), 1700000000 as i64)?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function reads_base_256_numbers() -> Result<(), TestError> {
+    const all: Array<Member> = members("tests/data/gnu-tar/base256.tar")?;
+    expect_equal(all.length(), 1 as i64)?;
+    expect_equal(all[0].header.uid(), 4000000000 as u64)?;
+    return expect_equal(all[0].header.modified_time(), -100000 as i64);
+}
+
+![test]
+function marks_sparse_files_and_does_not_extract_them() -> Result<(), TestError> {
+    for (name in ["tests/data/gnu-tar/sparse-gnu.tar", "tests/data/gnu-tar/sparse-pax.tar"]) {
+        const all: Array<Member> = members(name)?;
+        expect_equal(all.length(), 1 as i64)?;
+        expect_true(all[0].header.is_sparse(), "sparse")?;
+        const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+        mut file: File = File::open(Path::from(name))?;
+        match (Tar::extract(&file, scratch.path(), &ExtractOptions::new())) {
+            Result::Err(TarError::Unsupported(_, _)) => { }
+            _ => { return expect_true(false, "refused"); }
+        }
+    }
+    return Result::Ok(());
+}
+
+![test]
+function reads_bsdtar_archives() -> Result<(), TestError> {
+    mut long_directory: String = String::from_str("tree/sub/");
+    long_directory.append(Str::new("x").repeat(120));
+    mut inner: String = long_directory.clone();
+    inner.append("/inner.txt");
+    for (name in ["tests/data/bsdtar/bsdtar.tar", "tests/data/bsdtar/bsdtar-pax.tar"]) {
+        const all: Array<Member> = members(name)?;
+        expect_equal(all.length(), 6 as i64)?;
+        expect_true(member(&all, "tree/hello.txt")?.data.as_slice() == Str::new("hello, tar\n").as_bytes(), "hello")?;
+        expect_true(member(&all, "tree/sub/second.txt")?.data.as_slice() == Str::new("second\n").as_bytes(), "second")?;
+        mut directory: String = long_directory.clone();
+        directory.append("/");
+        expect_true(member(&all, directory.as_str())?.header.is_directory(), "the long directory")?;
+        expect_true(member(&all, inner.as_str())?.data.as_slice() == Str::new("long\n").as_bytes(), "a long path")?;
+        expect_equal(member(&all, "tree/hello.txt")?.header.modified_time(), 1700000000 as i64)?;
+    }
+    const ustar: Array<Member> = members("tests/data/bsdtar/bsdtar-ustar.tar")?;
+    expect_equal(ustar.length(), 1 as i64)?;
+    return expect_true(ustar[0].header.path() == "tree/hello.txt", "one file");
+}
+
+![test]
+function extracts_a_gnu_tar_archive() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut file: File = File::open(Path::from("tests/data/gnu-tar/pax.tar"))?;
+    mut options: ExtractOptions = ExtractOptions::new();
+    options = options.symlinks(SymlinkPolicy::Skip);
+    const summary: ExtractSummary = check(Tar::extract(&file, scratch.path(), &options))?;
+    expect_equal(summary.files, 6 as i64)?;
+    expect_equal(summary.directories, 8 as i64)?;
+    expect_equal(summary.hard_links, 1 as i64)?;
+    expect_equal(summary.skipped, 1 as i64)?;
+    const root: PathBuf = scratch.path().join("tree");
+    expect_true(File::read_text(root.join("sub/hard-hello").as_path())? == "hello, tar\n", "the hard link")?;
+    expect_true(File::read_text(root.join("sub/café.txt").as_path())? == "café\n", "the accented name")?;
+    const deep: PathBuf = long_form(scratch.path().join(deep_path().as_str()).as_path());
+    expect_true(File::read_text(deep.as_path())? == "deep\n", "the deep file")?;
+    return expect_equal(root.join("hello.txt").metadata()?.modified_seconds(), 1700000000 as i64);
+}

@@ -1,0 +1,207 @@
+///! What can go wrong: `TarError`, the error every fallible call of this
+///! library returns.
+///!
+///! ```cryo
+///! import Tar::{ Reader, TarError };
+///! import std::collections::array::{ Array };
+///! import std::collections::string::{ String };
+///! import std::io::cursor::{ Cursor };
+///!
+///! // The names in `archive`, or `None` when it is not a readable tar archive.
+///! function names_in(archive: Array<u8>) -> Result<Option<Array<String>>, TarError> {
+///!     mut source: Cursor = Cursor::new(archive);
+///!     mut reader: Reader<Cursor> = Reader::new(&source);
+///!     mut names: Array<String> = Array::new();
+///!     loop {
+///!         match (reader.next_entry()) {
+///!             Result::Ok(Option::Some(header)) => { names.push(String::from_str(header.path())); }
+///!             Result::Ok(Option::None) => { return Result::Ok(Option::Some(names)); }
+///!             Result::Err(error) => {
+///!                 if (error.is_corrupt_input()) {
+///!                     return Result::Ok(Option::None);
+///!                 }
+///!                 return Result::Err(error);
+///!             }
+///!         }
+///!     }
+///! }
+///! ```
+
+namespace Tar::error;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::convert::{ From };
+import std::core::error::{ Error };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::fmt::error::{ FormatError };
+import std::io::error::{ IoError, IoErrorKind };
+
+/// The error of every fallible call in this library.
+public type enum TarError {
+    /// Reading or writing the archive, or a file on disk, failed.
+    Io(IoError);
+    /// The archive ends in the middle of a header or of an entry's data:
+    /// the number of bytes it holds.
+    UnexpectedEnd(u64);
+    /// A header block's checksum does not match its contents: the offset of
+    /// the block in the archive.
+    ChecksumMismatch(u64);
+    /// A header is malformed: what is wrong with it, and the offset of the
+    /// block in the archive.
+    InvalidHeader(String, u64);
+    /// A PAX extended header is malformed: what is wrong with it.
+    InvalidExtendedHeader(String);
+    /// A PAX extended header or a GNU long name is larger than the reader's
+    /// limit allows: the limit.
+    MetadataTooLarge(i64);
+    /// A value cannot be written in the archive's format: the field, and
+    /// why.
+    Unrepresentable(String, String);
+    /// An entry's data was not written to the length its header declares:
+    /// the length declared, and the length written.
+    SizeMismatch(i64, i64);
+    /// An entry was refused by extraction because following its path, or
+    /// the target of its link, would leave the destination or pass through
+    /// a symbolic link: the entry's path, and why.
+    UnsafePath(String, String);
+    /// The destination already holds something at an entry's path, and
+    /// extraction was not allowed to replace it: the entry's path.
+    AlreadyExists(String);
+    /// Extraction met an entry it cannot or may not create: the entry's
+    /// path, and why.
+    Unsupported(String, String);
+    /// An extraction limit was exceeded: which one, and its value.
+    LimitExceeded(String, i64);
+    /// The writer was used out of order: what was asked of it.
+    InvalidState(String);
+}
+
+/// A copy of `error`, which `IoError` cannot make itself: its kind, code,
+/// and the operation and path it records.
+internal function copy_io_error(error: &IoError) -> IoError {
+    const copy: IoError = IoError::new(error.kind.clone(), error.os_code);
+    match (error.operation()) {
+        Option::Some(operation) => {
+            match (error.path()) {
+                Option::Some(path) => { return copy.with_context(operation, path); }
+                Option::None => { }
+            }
+        }
+        Option::None => { }
+    }
+    return copy;
+}
+
+implement enum TarError {
+    /// Whether the archive, not the program or the machine, is at fault: it
+    /// is cut short, damaged, malformed, or holds metadata beyond the
+    /// reader's limit.
+    public is_corrupt_input(&this) -> boolean {
+        return match (this) {
+            TarError::UnexpectedEnd(_) => { true }
+            TarError::ChecksumMismatch(_) => { true }
+            TarError::InvalidHeader(_, _) => { true }
+            TarError::InvalidExtendedHeader(_) => { true }
+            TarError::MetadataTooLarge(_) => { true }
+            _ => { false }
+        };
+    }
+
+    /// Whether extraction refused an entry for the destination's safety:
+    /// a path or a link that would escape it.
+    public is_unsafe_path(&this) -> boolean {
+        return match (this) {
+            TarError::UnsafePath(_, _) => { true }
+            _ => { false }
+        };
+    }
+
+    /// The I/O error behind this one, when it is one.
+    public io_error(&this) -> Option<&IoError> {
+        return match (this) {
+            TarError::Io(error) => { Option::Some(error) }
+            _ => { Option::None }
+        };
+    }
+
+    /// The `IoErrorKind` this error is reported as through the `Read` and
+    /// `Write` traits: an I/O error's own kind, `UnexpectedEof` for an
+    /// archive cut short, `InvalidData` for a damaged one, `InvalidInput`
+    /// for a misuse, `Other` for the rest.
+    public io_kind(&this) -> IoErrorKind {
+        return match (this) {
+            TarError::Io(error) => { error.kind.clone() }
+            TarError::UnexpectedEnd(_) => { IoErrorKind::UnexpectedEof }
+            TarError::SizeMismatch(_, _) => { IoErrorKind::InvalidInput }
+            TarError::InvalidState(_) => { IoErrorKind::InvalidInput }
+            TarError::Unrepresentable(_, _) => { IoErrorKind::InvalidInput }
+            TarError::AlreadyExists(_) => { IoErrorKind::AlreadyExists }
+            TarError::Unsupported(_, _) => { IoErrorKind::Unsupported }
+            _ => { this.is_corrupt_input() ? IoErrorKind::InvalidData : IoErrorKind::Other }
+        };
+    }
+
+    /// An `IoError` of this error's kind, keeping an I/O error's code and
+    /// path.
+    public to_io_error(&this) -> IoError {
+        return match (this) {
+            TarError::Io(error) => { copy_io_error(error) }
+            _ => { IoError::new(this.io_kind(), 0) }
+        };
+    }
+}
+
+implement trait Clone for enum TarError {
+    clone(&this) -> TarError {
+        return match (this) {
+            TarError::Io(error) => { TarError::Io(copy_io_error(error)) }
+            TarError::UnexpectedEnd(length) => { TarError::UnexpectedEnd(length) }
+            TarError::ChecksumMismatch(offset) => { TarError::ChecksumMismatch(offset) }
+            TarError::InvalidHeader(reason, offset) => { TarError::InvalidHeader(reason.clone(), offset) }
+            TarError::InvalidExtendedHeader(reason) => { TarError::InvalidExtendedHeader(reason.clone()) }
+            TarError::MetadataTooLarge(limit) => { TarError::MetadataTooLarge(limit) }
+            TarError::Unrepresentable(field, reason) => { TarError::Unrepresentable(field.clone(), reason.clone()) }
+            TarError::SizeMismatch(declared, written) => { TarError::SizeMismatch(declared, written) }
+            TarError::UnsafePath(path, reason) => { TarError::UnsafePath(path.clone(), reason.clone()) }
+            TarError::AlreadyExists(path) => { TarError::AlreadyExists(path.clone()) }
+            TarError::Unsupported(path, reason) => { TarError::Unsupported(path.clone(), reason.clone()) }
+            TarError::LimitExceeded(limit, value) => { TarError::LimitExceeded(limit.clone(), value) }
+            TarError::InvalidState(what) => { TarError::InvalidState(what.clone()) }
+        };
+    }
+}
+
+implement trait From<IoError> for enum TarError {
+    static from(error: IoError) -> TarError {
+        return TarError::Io(error);
+    }
+}
+
+implement trait Display for enum TarError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this) {
+            TarError::Io(error) => { f.write(f"{error}") }
+            TarError::UnexpectedEnd(length) => { f.write(f"the archive ends early, after {length} bytes") }
+            TarError::ChecksumMismatch(offset) => { f.write(f"the header at byte {offset} fails its checksum") }
+            TarError::InvalidHeader(reason, offset) => { f.write(f"the header at byte {offset} is malformed: {reason}") }
+            TarError::InvalidExtendedHeader(reason) => { f.write(f"a PAX extended header is malformed: {reason}") }
+            TarError::MetadataTooLarge(limit) => { f.write(f"an extended header or long name is larger than the limit of {limit} bytes") }
+            TarError::Unrepresentable(field, reason) => { f.write(f"cannot write the {field}: {reason}") }
+            TarError::SizeMismatch(declared, written) => { f.write(f"the entry declares {declared} bytes of data, but {written} were written") }
+            TarError::UnsafePath(path, reason) => { f.write(f"refused the entry {path}: {reason}") }
+            TarError::AlreadyExists(path) => { f.write(f"{path} already exists") }
+            TarError::Unsupported(path, reason) => { f.write(f"cannot extract {path}: {reason}") }
+            TarError::LimitExceeded(limit, value) => { f.write(f"the archive exceeds the {limit} limit of {value}") }
+            TarError::InvalidState(what) => { f.write(f"the writer cannot {what} now") }
+        };
+    }
+}
+
+implement trait Debug for enum TarError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"TarError({this})");
+    }
+}
+
+implement trait Error for enum TarError { }

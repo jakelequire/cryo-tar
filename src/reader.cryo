@@ -1,0 +1,570 @@
+///! Reading an archive: `Reader`, which walks the entries of a tar stream
+///! from any `Read`, one at a time, in constant memory.
+///!
+///! `next_entry` returns each entry's `Header`; the entry's data is then
+///! read from the reader itself, which is a `Read` that ends where the
+///! entry's data does. Data left unread is skipped by the next call to
+///! `next_entry`. The reader understands POSIX ustar headers, PAX extended
+///! headers (global and per entry), GNU long names and long link names,
+///! GNU base-256 numbers, and the original Unix format.
+///!
+///! ```cryo
+///! import Tar::{ Header, Reader, TarError };
+///! import std::collections::array::{ Array };
+///! import std::fs::file::{ File };
+///! import std::fs::path::{ Path };
+///!
+///! // The text of the file at `wanted` in the archive at `path`.
+///! function read_member(path: Path, wanted: Str) -> Result<Option<Array<u8>>, TarError> {
+///!     mut file: File = File::open(path)?;
+///!     mut reader: Reader<File> = Reader::new(&file);
+///!     loop {
+///!         match (reader.next_entry()?) {
+///!             Option::Some(header) => {
+///!                 if (header.is_file() && header.path() == wanted) {
+///!                     return Result::Ok(Option::Some(reader.read_data()?));
+///!                 }
+///!             }
+///!             Option::None => { return Result::Ok(Option::None); }
+///!         }
+///!     }
+///! }
+///! ```
+///!
+///! A `Reader` over a `Zstd::Decoder` reads a `.tar.zst` archive the same
+///! way.
+
+namespace Tar::reader;
+
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::option::{ Option };
+import std::core::slice::{ Slice };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ Read, Write };
+
+import Tar::block;
+import Tar::block::{ BLOCK_SIZE, Magic };
+import Tar::error::{ TarError };
+import Tar::header::{ EntryType, Header, PaxRecord };
+import Tar::pax;
+
+/// The largest PAX extended header or GNU long name a reader accepts
+/// unless told otherwise: 1 MiB.
+public const DEFAULT_METADATA_LIMIT: i64 = 1048576;
+
+/// The size of the buffer skipped data passes through.
+private const SKIP_BUFFER_SIZE: i64 = 65536;
+
+/// A reader of the entries of a tar archive read from `R`.
+///
+/// Like the standard library's buffered streams it borrows the reader
+/// under it, which must outlive it. It reads no further than the archive's
+/// end-of-archive marker, so whatever follows the archive in `R` is left
+/// unread.
+public type struct Reader<R> where R: Read {
+    private source: mut &R;
+    private remaining: i64;
+    private padding: i64;
+    private consumed: u64;
+    private globals: Array<PaxRecord>;
+    private done: boolean;
+    private limit: i64;
+    private failure: Option<TarError>;
+    private block: Array<u8>;
+
+    /// A reader of the archive read from `source`.
+    public static new(source: mut &R) -> Reader<R>
+    where R: Read {
+        return Reader::<R> {
+            source: source,
+            remaining: 0,
+            padding: 0,
+            consumed: 0,
+            globals: Array::new(),
+            done: false,
+            limit: DEFAULT_METADATA_LIMIT,
+            failure: Option::None,
+            block: block::zero_block()
+        };
+    }
+
+    /// Set the largest PAX extended header or GNU long name the reader
+    /// accepts, in bytes; a larger one fails with
+    /// `TarError::MetadataTooLarge`. The limit keeps a hostile archive from
+    /// making the reader hold an arbitrary amount of memory.
+    public set_metadata_limit(mut &this, limit: i64) -> void {
+        this.limit = limit;
+    }
+
+    /// The header of the next entry, or `None` at the end of the archive.
+    /// Whatever is left of the current entry's data is skipped first.
+    ///
+    /// The end is the archive's marker (a block of zeros), or the end of
+    /// the stream between two entries, which some writers leave the marker
+    /// out of. The end of the stream inside a header or an entry's data is
+    /// `TarError::UnexpectedEnd`.
+    public next_entry(mut &this) -> Result<Option<Header>, TarError> {
+        if (this.done) {
+            return Result::Ok(Option::None);
+        }
+        this.skip_rest()?;
+        mut long_name: Option<Array<u8>> = Option::None;
+        mut long_link: Option<Array<u8>> = Option::None;
+        mut local: Array<PaxRecord> = Array::new();
+        mut pending: boolean = false;
+        loop {
+            const at: u64 = this.consumed;
+            const count: i64 = this.fill_block()?;
+            if (count == 0) {
+                this.done = true;
+                if (pending) {
+                    return this.fail(TarError::UnexpectedEnd(this.consumed));
+                }
+                return Result::Ok(Option::None);
+            }
+            if (count < BLOCK_SIZE) {
+                return this.fail(TarError::UnexpectedEnd(this.consumed));
+            }
+            if (block::is_zero(this.block.as_slice())) {
+                this.done = true;
+                if (pending) {
+                    return this.fail(TarError::InvalidHeader(
+                        String::from_str("an extended header or long name with no entry after it"), at));
+                }
+                // The marker is two blocks; the second is read when the
+                // stream has it, so a stream of archives can go on.
+                this.fill_block()?;
+                return Result::Ok(Option::None);
+            }
+            this.verify_checksum(at)?;
+            const flag: u8 = this.block[block::TYPE_OFFSET];
+            const size: i64 = this.number(block::SIZE_OFFSET, 12, "size", at)?;
+            if (size < 0) {
+                return this.fail(TarError::InvalidHeader(String::from_str("a negative size"), at));
+            }
+            // 'x' and 'g' are PAX headers ('X' is an early Solaris form of
+            // 'x'); 'L' and 'K' are GNU long names.
+            if (flag == 120 || flag == 88 || flag == 103 || flag == 76 || flag == 75) {
+                if (size > this.limit) {
+                    return this.fail(TarError::MetadataTooLarge(this.limit));
+                }
+                const data: Array<u8> = this.read_metadata(size)?;
+                pending = true;
+                if (flag == 76) {
+                    long_name = Option::Some(trim_nuls(data.as_slice()));
+                } else if (flag == 75) {
+                    long_link = Option::Some(trim_nuls(data.as_slice()));
+                } else {
+                    const records: Array<PaxRecord> = match (pax::parse_records(data.as_slice())) {
+                        Result::Ok(parsed) => { parsed }
+                        Result::Err(error) => { return this.fail(error); }
+                    };
+                    if (flag == 103) {
+                        this.merge_globals(records);
+                        pending = long_name.is_some() || long_link.is_some() || !local.is_empty();
+                    } else {
+                        for (record in records.iterate_references()) {
+                            local.push(record.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            const header: Header = this.decode(at, size, &long_name, &long_link, &local)?;
+            this.remaining = header.size();
+            this.padding = block::padding_for(header.size());
+            return Result::Ok(Option::Some(header));
+        }
+    }
+
+    /// The rest of the current entry's data. For data from outside the
+    /// program, check `Header.size` before reading a whole entry into
+    /// memory, or stream it with `copy_data_to` or the `Read` trait.
+    public read_data(mut &this) -> Result<Array<u8>, TarError> {
+        mut data: Array<u8> = Array::new();
+        if (this.remaining > 0) {
+            data.resize(this.remaining, 0);
+            const wanted: i64 = this.remaining;
+            const count: i64 = this.fill_data(data.as_mutable_slice())?;
+            if (count < wanted) {
+                return this.fail(TarError::UnexpectedEnd(this.consumed));
+            }
+        }
+        return Result::Ok(data);
+    }
+
+    /// Write the rest of the current entry's data to `sink`, a buffer at a
+    /// time: the number of bytes written.
+    public copy_data_to<W>(mut &this, sink: mut &W) -> Result<i64, TarError>
+    where W: Write {
+        mut buffer: Array<u8> = Array::new();
+        mut size: i64 = SKIP_BUFFER_SIZE;
+        if (this.remaining < size) {
+            size = this.remaining;
+        }
+        buffer.resize(size, 0);
+        mut total: i64 = 0;
+        while (this.remaining > 0) {
+            mut chunk: i64 = buffer.length();
+            if (this.remaining < chunk) {
+                chunk = this.remaining;
+            }
+            const count: i64 = this.fill_data(buffer.as_mutable_slice().subslice_mutable(0, chunk))?;
+            if (count < chunk) {
+                return this.fail(TarError::UnexpectedEnd(this.consumed));
+            }
+            sink.write(buffer.as_slice().subslice(0, count))?;
+            total = total + count;
+        }
+        return Result::Ok(total);
+    }
+
+    /// Skip the rest of the current entry's data.
+    public skip_data(mut &this) -> Result<(), TarError> {
+        return this.skip_rest();
+    }
+
+    /// The number of bytes of the current entry's data not yet read.
+    public data_remaining(&this) -> i64 {
+        return this.remaining;
+    }
+
+    /// The number of bytes read from the archive so far.
+    public position(&this) -> u64 {
+        return this.consumed;
+    }
+
+    /// The failure behind the last `IoError` the `Read` trait returned,
+    /// which says more than its `IoErrorKind`.
+    public last_error(&this) -> Option<TarError> {
+        return this.failure.clone();
+    }
+
+    /// The reader the archive comes from.
+    public get_reference(&this) -> &R {
+        return &*this.source;
+    }
+
+    /// Skip the current entry's unread data and its padding.
+    private skip_rest(mut &this) -> Result<(), TarError> {
+        mut left: i64 = this.remaining + this.padding;
+        if (left == 0) {
+            return Result::Ok(());
+        }
+        mut buffer: Array<u8> = Array::new();
+        if (left < SKIP_BUFFER_SIZE) {
+            buffer.resize(left, 0);
+        } else {
+            buffer.resize(SKIP_BUFFER_SIZE, 0);
+        }
+        while (left > 0) {
+            mut chunk: i64 = buffer.length();
+            if (left < chunk) {
+                chunk = left;
+            }
+            const count: i64 = this.fill(buffer.as_mutable_slice().subslice_mutable(0, chunk))?;
+            if (count < chunk) {
+                return this.fail(TarError::UnexpectedEnd(this.consumed));
+            }
+            left = left - count;
+        }
+        this.remaining = 0;
+        this.padding = 0;
+        return Result::Ok(());
+    }
+
+    /// Read the next block into `this.block`: the bytes read, 512 unless
+    /// the stream ended first.
+    private fill_block(mut &this) -> Result<i64, TarError> {
+        mut buffer: Array<u8> = block::zero_block();
+        const count: i64 = this.fill(buffer.as_mutable_slice())?;
+        this.block = buffer;
+        return Result::Ok(count);
+    }
+
+    /// Read into `buffer` until it is full or the stream ends: the bytes
+    /// read.
+    private fill(mut &this, buffer: mut &Slice<u8>) -> Result<i64, TarError> {
+        mut total: i64 = 0;
+        while (total < buffer.length()) {
+            match (this.source.read(buffer.subslice_mutable(total, buffer.length()))) {
+                Result::Ok(count) => {
+                    if (count == 0) {
+                        break;
+                    }
+                    total = total + count;
+                    this.consumed = this.consumed + (count as u64);
+                }
+                Result::Err(error) => {
+                    if (error.kind != IoErrorKind::Interrupted) {
+                        return this.fail(TarError::Io(error));
+                    }
+                }
+            }
+        }
+        return Result::Ok(total);
+    }
+
+    /// Read the current entry's data into `buffer`, which is no longer
+    /// than what remains: the bytes read.
+    private fill_data(mut &this, buffer: mut &Slice<u8>) -> Result<i64, TarError> {
+        const count: i64 = this.fill(buffer)?;
+        this.remaining = this.remaining - count;
+        return Result::Ok(count);
+    }
+
+    /// Read a metadata entry's `size` bytes of data and its padding.
+    private read_metadata(mut &this, size: i64) -> Result<Array<u8>, TarError> {
+        mut data: Array<u8> = Array::new();
+        data.resize(size + block::padding_for(size), 0);
+        const count: i64 = this.fill(data.as_mutable_slice())?;
+        if (count < data.length()) {
+            return this.fail(TarError::UnexpectedEnd(this.consumed));
+        }
+        data.truncate(size);
+        return Result::Ok(data);
+    }
+
+    /// Fail unless the block's checksum field matches its contents.
+    private verify_checksum(mut &this, at: u64) -> Result<(), TarError> {
+        const stored: Option<i64> = block::parse_number(
+            block::field(this.block.as_slice(), block::CHECKSUM_OFFSET, block::CHECKSUM_LENGTH));
+        const sums: (i64, i64) = block::checksums(this.block.as_slice());
+        match (stored) {
+            Option::Some(value) => {
+                if (value == sums.0 || value == sums.1) {
+                    return Result::Ok(());
+                }
+            }
+            Option::None => { }
+        }
+        return this.fail(TarError::ChecksumMismatch(at));
+    }
+
+    /// The numeric field of `length` bytes at `offset`, named `name` in
+    /// the error when it is malformed.
+    private number(mut &this, offset: i64, length: i64, name: Str, at: u64) -> Result<i64, TarError> {
+        match (block::parse_number(block::field(this.block.as_slice(), offset, length))) {
+            Option::Some(value) => { return Result::Ok(value); }
+            Option::None => {
+                mut reason: String = String::from_str("an unreadable ");
+                reason.append(name);
+                reason.append(" field");
+                return this.fail(TarError::InvalidHeader(reason, at));
+            }
+        }
+    }
+
+    /// Merge a global PAX header's records into those in force: a record
+    /// replaces an earlier one of its key, and an empty value removes it.
+    private merge_globals(mut &this, records: Array<PaxRecord>) -> void {
+        for (record in records.iterate_references()) {
+            mut index: i64 = 0;
+            while (index < this.globals.length()) {
+                if (this.globals[index].key() == record.key()) {
+                    this.globals.remove(index);
+                } else {
+                    index++;
+                }
+            }
+            if (!record.value().is_empty()) {
+                this.globals.push(record.clone());
+            }
+        }
+    }
+
+    /// The header of the entry in `this.block`, with the long names and
+    /// PAX records that came before it applied.
+    private decode(mut &this, at: u64, size: i64, long_name: &Option<Array<u8>>, long_link: &Option<Array<u8>>,
+                   local: &Array<PaxRecord>) -> Result<Header, TarError> {
+        const magic: Magic = block::magic_of(this.block.as_slice());
+        const flag: u8 = this.block[block::TYPE_OFFSET];
+        mut kind: EntryType = EntryType::from_flag(flag);
+
+        // The path: the prefix and name fields, a GNU long name, or a PAX
+        // record, each overriding the one before.
+        mut name: Array<u8> = Array::new();
+        const prefix: &Slice<u8> = block::text(this.block.as_slice(), block::PREFIX_OFFSET, block::PREFIX_LENGTH);
+        if (magic == Magic::Ustar && !prefix.is_empty()) {
+            name.append(prefix);
+            name.push(47);
+        }
+        name.append(block::text(this.block.as_slice(), block::NAME_OFFSET, block::NAME_LENGTH));
+        mut link: Array<u8> = Array::new();
+        link.append(block::text(this.block.as_slice(), block::LINK_OFFSET, block::LINK_LENGTH));
+        match (long_name) {
+            Option::Some(bytes) => { name = bytes.clone(); }
+            Option::None => { }
+        }
+        match (long_link) {
+            Option::Some(bytes) => { link = bytes.clone(); }
+            Option::None => { }
+        }
+
+        // An old archive marks a directory by a trailing slash alone.
+        if (kind == EntryType::Regular && flag == 0 && name.length() > 0 && name[name.length() - 1] == 47) {
+            kind = EntryType::Directory;
+        }
+
+        mut header: Header = Header::new(kind.clone(), "");
+        header.set_mode((this.number(block::MODE_OFFSET, block::ID_LENGTH, "mode", at)? as u32) & 0o7777);
+        header.set_uid(this.number(block::UID_OFFSET, block::ID_LENGTH, "uid", at)? as u64);
+        header.set_gid(this.number(block::GID_OFFSET, block::ID_LENGTH, "gid", at)? as u64);
+        header.set_modified_time(this.number(block::MTIME_OFFSET, block::TIME_LENGTH, "mtime", at)?, 0);
+        mut data_size: i64 = size;
+        if (magic != Magic::V7) {
+            header.set_user_name(lossy(block::text(this.block.as_slice(), block::USER_NAME_OFFSET,
+                                                   block::OWNER_NAME_LENGTH)).0.as_str());
+            header.set_group_name(lossy(block::text(this.block.as_slice(), block::GROUP_NAME_OFFSET,
+                                                    block::OWNER_NAME_LENGTH)).0.as_str());
+            if (kind == EntryType::CharacterDevice || kind == EntryType::BlockDevice) {
+                const major: i64 = this.number(block::MAJOR_OFFSET, block::ID_LENGTH, "device major", at)?;
+                const minor: i64 = this.number(block::MINOR_OFFSET, block::ID_LENGTH, "device minor", at)?;
+                header.set_device(major as u32, minor as u32);
+            }
+        }
+        if (kind == EntryType::Other(83)) {
+            header.set_sparse(true);
+        }
+
+        // PAX records: the global ones in force, then the entry's own.
+        mut extensions: Array<PaxRecord> = Array::new();
+        mut index: i64 = 0;
+        while (index < this.globals.length() + local.length()) {
+            mut record: PaxRecord = PaxRecord::new("", "");
+            if (index < this.globals.length()) {
+                record = this.globals[index].clone();
+            } else {
+                record = local[index - this.globals.length()].clone();
+            }
+            index++;
+            const key: Str = record.key();
+            const value: &Slice<u8> = record.value();
+            if (key == "path") {
+                if (!value.is_empty()) { name.clear(); name.append(value); }
+            } else if (key == "linkpath") {
+                if (!value.is_empty()) { link.clear(); link.append(value); }
+            } else if (key == "size") {
+                if (!value.is_empty()) { data_size = this.integer_record(key, value)?; }
+            } else if (key == "uid") {
+                if (!value.is_empty()) { header.set_uid(this.integer_record(key, value)? as u64); }
+            } else if (key == "gid") {
+                if (!value.is_empty()) { header.set_gid(this.integer_record(key, value)? as u64); }
+            } else if (key == "uname") {
+                header.set_user_name(lossy(value).0.as_str());
+            } else if (key == "gname") {
+                header.set_group_name(lossy(value).0.as_str());
+            } else if (key == "mtime") {
+                if (!value.is_empty()) {
+                    match (pax::parse_time(value)) {
+                        Option::Some(time) => { header.set_modified_time(time.0, time.1); }
+                        Option::None => { return this.fail(TarError::InvalidExtendedHeader(String::from_str("an unreadable mtime"))); }
+                    }
+                }
+            } else {
+                if (key.starts_with("GNU.sparse.")) {
+                    header.set_sparse(true);
+                }
+                extensions.push(record.clone());
+            }
+        }
+        header.take_records(extensions);
+
+        const decoded_name: (String, boolean) = lossy(name.as_slice());
+        const decoded_link: (String, boolean) = lossy(link.as_slice());
+        header.set_path_owned(decoded_name.0.clone());
+        header.set_link_owned(decoded_link.0.clone());
+        header.set_utf8_names(decoded_name.1 && decoded_link.1);
+        if (!kind.has_data()) {
+            data_size = 0;
+        }
+        header.set_size(data_size);
+        return Result::Ok(header);
+    }
+
+    /// A PAX record's decimal value.
+    private integer_record(mut &this, key: Str, value: &Slice<u8>) -> Result<i64, TarError> {
+        match (pax::parse_integer(value)) {
+            Option::Some(number) => { return Result::Ok(number); }
+            Option::None => {
+                mut reason: String = String::from_str("an unreadable ");
+                reason.append(key);
+                return this.fail(TarError::InvalidExtendedHeader(reason));
+            }
+        }
+    }
+
+    /// Record `error` as the last failure and return it.
+    private fail<T>(mut &this, error: TarError) -> Result<T, TarError> {
+        this.failure = Option::Some(error.clone());
+        if (error.is_corrupt_input()) {
+            this.done = true;
+        }
+        return Result::Err(error);
+    }
+}
+
+/// The current entry's data, read through the standard `Read` trait. A
+/// read returns 0 at the end of the entry's data, not of the archive.
+implement<R> trait Read for struct Reader<R>
+where R: Read {
+    read(mut &this, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
+        if (buffer.length() == 0 || this.remaining == 0) {
+            return Result::Ok(0);
+        }
+        mut chunk: i64 = buffer.length();
+        if (this.remaining < chunk) {
+            chunk = this.remaining;
+        }
+        loop {
+            match (this.source.read(buffer.subslice_mutable(0, chunk))) {
+                Result::Ok(count) => {
+                    if (count == 0) {
+                        const error: TarError = TarError::UnexpectedEnd(this.consumed);
+                        this.failure = Option::Some(error.clone());
+                        this.done = true;
+                        return Result::Err(error.to_io_error());
+                    }
+                    this.remaining = this.remaining - count;
+                    this.consumed = this.consumed + (count as u64);
+                    return Result::Ok(count);
+                }
+                Result::Err(error) => {
+                    if (error.kind != IoErrorKind::Interrupted) {
+                        const failure: TarError = TarError::Io(error);
+                        const reported: IoError = failure.to_io_error();
+                        this.failure = Option::Some(failure);
+                        return Result::Err(reported);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `bytes` up to the first NUL, as GNU long names are stored.
+private function trim_nuls(bytes: &Slice<u8>) -> Array<u8> {
+    mut end: i64 = 0;
+    while (end < bytes.length() && bytes[end] != 0) {
+        end++;
+    }
+    mut result: Array<u8> = Array::new();
+    result.append(bytes.subslice(0, end));
+    return result;
+}
+
+/// `bytes` as text, and whether they were UTF-8. Bytes that are not are
+/// read as Latin-1, each byte the character of the same number.
+internal function lossy(bytes: &Slice<u8>) -> (String, boolean) {
+    match (Str::from_utf8(bytes)) {
+        Result::Ok(text) => { return (String::from_str(text), true); }
+        Result::Err(_) => { }
+    }
+    mut text: String = String::with_capacity(bytes.length() * 2);
+    for (byte in bytes.iter()) {
+        text.push((byte as u32) as char);
+    }
+    return (text, false);
+}

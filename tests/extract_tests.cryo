@@ -1,0 +1,423 @@
+![config(testing)]
+namespace extract_tests;
+
+// Extraction: what it makes, and every way an archive could try to write
+// outside the destination, which it must refuse.
+
+import Tar;
+import Tar::{ EntryType, ExtractOptions, ExtractSummary, Header, SymlinkPolicy, TarError, Writer };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::metadata::{ Metadata };
+import std::fs::path::{ Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::io::cursor::{ Cursor };
+import std::io::error::{ IoErrorKind };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, TarError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// An archive builder for the tests: entries with text data.
+type struct Builder {
+    private sink: Cursor;
+    private headers: Array<Header>;
+    private contents: Array<String>;
+
+    public static new() -> Builder {
+        return Builder { sink: Cursor::empty(), headers: Array::new(), contents: Array::new() };
+    }
+
+    public file(mut &this, path: Str, text: Str) -> void {
+        this.headers.push(Header::file(path, text.length()));
+        this.contents.push(String::from_str(text));
+    }
+
+    public directory(mut &this, path: Str) -> void {
+        this.headers.push(Header::directory(path));
+        this.contents.push(String::new());
+    }
+
+    public symlink(mut &this, path: Str, target: Str) -> void {
+        this.headers.push(Header::symlink(path, target));
+        this.contents.push(String::new());
+    }
+
+    public hard_link(mut &this, path: Str, target: Str) -> void {
+        this.headers.push(Header::hard_link(path, target));
+        this.contents.push(String::new());
+    }
+
+    public header(mut &this, header: Header, text: Str) -> void {
+        this.headers.push(header);
+        this.contents.push(String::from_str(text));
+    }
+
+    public bytes(&this) -> Array<u8> {
+        mut sink: Cursor = Cursor::empty();
+        {
+            mut writer: Writer<Cursor> = Writer::new(&sink);
+            mut index: i64 = 0;
+            while (index < this.headers.length()) {
+                writer.append(&this.headers[index], this.contents[index].as_bytes()).unwrap();
+                index++;
+            }
+            writer.finish().unwrap();
+        }
+        return sink.into_inner();
+    }
+}
+
+/// Extract `builder`'s archive into `destination`.
+function unpack(builder: &Builder, destination: Path, options: &ExtractOptions) -> Result<ExtractSummary, TarError> {
+    mut source: Cursor = Cursor::new(builder.bytes());
+    return Tar::extract(&source, destination, options);
+}
+
+/// Whether this machine lets the tests make symbolic links (Windows needs
+/// Developer Mode or the privilege).
+function symlinks_supported() -> boolean {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create().unwrap();
+    mut builder: Builder = Builder::new();
+    builder.file("target", "x");
+    builder.symlink("probe", "target");
+    return unpack(&builder, scratch.path(), &ExtractOptions::new()).is_ok();
+}
+
+/// Fail unless `result` is an `UnsafePath` refusal.
+function expect_unsafe(result: Result<ExtractSummary, TarError>, message: Str) -> Result<(), TestError> {
+    match (result) {
+        Result::Ok(_) => { return Result::Err(TestError::failed(message)); }
+        Result::Err(error) => {
+            if (!error.is_unsafe_path()) {
+                mut text: String = String::from_str(message);
+                text.append(": ");
+                text.append(error);
+                return Result::Err(TestError::failed(text.as_str()));
+            }
+            return Result::Ok(());
+        }
+    }
+}
+
+/// The text of the file at `path`.
+function text_of(path: Path) -> String {
+    return File::read_text(path).unwrap();
+}
+
+![test]
+function a_tree_is_extracted() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    builder.directory("app");
+    builder.file("app/readme.txt", "read me\n");
+    builder.file("./app/./nested/deep/file.txt", "deep\n");
+    builder.file("app/empty", "");
+    mut stamped: Header = Header::file("app/stamped", 5);
+    stamped.set_modified_time(1600000000, 0);
+    builder.header(stamped, "stamp");
+    const summary: ExtractSummary = check(unpack(&builder, scratch.path(), &ExtractOptions::new()))?;
+    expect_equal(summary.files, 4 as i64)?;
+    expect_equal(summary.directories, 1 as i64)?;
+    expect_equal(summary.bytes, 18 as i64)?;
+    const root: PathBuf = scratch.path().join("app");
+    expect_true(text_of(root.join("readme.txt").as_path()) == "read me\n", "readme")?;
+    expect_true(text_of(root.join("nested/deep/file.txt").as_path()) == "deep\n", "a file in made directories")?;
+    expect_equal(root.join("empty").metadata()?.length(), 0 as i64)?;
+    return expect_equal(root.join("stamped").metadata()?.modified_seconds(), 1600000000 as i64);
+}
+
+![test]
+function directory_times_are_set_after_their_contents() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    mut directory: Header = Header::directory("dated");
+    directory.set_modified_time(1500000000, 0);
+    builder.header(directory, "");
+    builder.file("dated/inside", "x");
+    check(unpack(&builder, scratch.path(), &ExtractOptions::new()))?;
+    return expect_equal(scratch.path().join("dated").metadata()?.modified_seconds(), 1500000000 as i64);
+}
+
+![test]
+function paths_that_climb_out_are_refused() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const destination: PathBuf = scratch.path().join("destination");
+    const paths: [Str; 8] = ["../evil", "inside/../../evil", "/evil", "\\evil", "C:evil", "c:/evil", "a\\..\\..\\evil",
+                             ".."];
+    for (path in paths) {
+        mut builder: Builder = Builder::new();
+        builder.file(path, "pwned");
+        expect_unsafe(unpack(&builder, destination.as_path(), &ExtractOptions::new()), path)?;
+    }
+    expect_false(scratch.path().join("evil").exists(), "nothing written beside the destination")?;
+    return Result::Ok(());
+}
+
+![test]
+function a_file_cannot_be_the_destination_itself() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    builder.file("./", "x");
+    return expect_unsafe(unpack(&builder, scratch.path(), &ExtractOptions::new()), "./ as a file");
+}
+
+![test]
+function symbolic_links_inside_are_made() -> Result<(), TestError> {
+    if (!symlinks_supported()) {
+        return Result::Ok(());
+    }
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    builder.symlink("app/current", "releases/1.0");
+    builder.file("app/releases/1.0/version", "1.0");
+    builder.symlink("app/releases/1.0/up", "../../top.txt");
+    builder.file("app/top.txt", "top");
+    builder.symlink("app/self", ".");
+    const summary: ExtractSummary = check(unpack(&builder, scratch.path(), &ExtractOptions::new()))?;
+    expect_equal(summary.symlinks, 3 as i64)?;
+    const root: PathBuf = scratch.path().join("app");
+    expect_true(root.join("current").symlink_metadata()?.is_symlink(), "a link")?;
+    expect_true(text_of(root.join("current/version").as_path()) == "1.0", "followed to a directory")?;
+    expect_true(text_of(root.join("releases/1.0/up").as_path()) == "top", "followed up and back")?;
+    return Result::Ok(());
+}
+
+![test]
+function symbolic_links_out_of_the_destination_are_refused() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const destination: PathBuf = scratch.path().join("destination");
+    const targets: [Str; 7] = ["/etc/passwd", "..", "../outside", "a/../../outside", "sub/../..", "C:/Windows",
+                               "\\\\server\\share"];
+    for (target in targets) {
+        mut builder: Builder = Builder::new();
+        builder.symlink("link", target);
+        expect_unsafe(unpack(&builder, destination.as_path(), &ExtractOptions::new()), target)?;
+    }
+    // Deeper links may climb as far as the destination, no further, and
+    // never after naming a directory (which a link could redirect).
+    mut deep: Builder = Builder::new();
+    deep.symlink("a/b/link", "../../../outside");
+    expect_unsafe(unpack(&deep, destination.as_path(), &ExtractOptions::new()), "three up from two down")?;
+    mut redirect: Builder = Builder::new();
+    redirect.symlink("a/b/link", "../c/../../..");
+    expect_unsafe(unpack(&redirect, destination.as_path(), &ExtractOptions::new()), "climbing after descending")?;
+    return Result::Ok(());
+}
+
+![test]
+function nothing_is_written_through_a_symbolic_link() -> Result<(), TestError> {
+    if (!symlinks_supported()) {
+        return Result::Ok(());
+    }
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const destination: PathBuf = scratch.path().join("destination");
+    // A link already in the destination, inside it but a link all the same.
+    mut first: Builder = Builder::new();
+    first.directory("real");
+    first.symlink("alias", "real");
+    check(unpack(&first, destination.as_path(), &ExtractOptions::new()))?;
+    mut second: Builder = Builder::new();
+    second.file("alias/planted", "x");
+    expect_unsafe(unpack(&second, destination.as_path(), &ExtractOptions::new()), "through an existing link")?;
+    expect_false(destination.join("real/planted").exists(), "nothing written through it")?;
+
+    // A link and an entry beneath its name in one archive: the entry
+    // makes a real directory, and the link then finds its place taken.
+    mut both: Builder = Builder::new();
+    both.symlink("escape", "real");
+    both.file("escape/file", "x");
+    const fresh: PathBuf = scratch.path().join("fresh");
+    match (unpack(&both, fresh.as_path(), &ExtractOptions::new())) {
+        Result::Ok(_) => { return expect_true(false, "the link's place is taken"); }
+        Result::Err(error) => {
+            match (error) {
+                TarError::AlreadyExists(_) => { }
+                _ => { return expect_true(false, "an AlreadyExists error"); }
+            }
+        }
+    }
+    return expect_false(fresh.join("escape").symlink_metadata()?.is_symlink(), "no link was made");
+}
+
+![test]
+function symlink_policies_skip_or_refuse() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    builder.file("file", "x");
+    builder.symlink("link", "file");
+    mut skip: ExtractOptions = ExtractOptions::new();
+    skip = skip.symlinks(SymlinkPolicy::Skip);
+    const summary: ExtractSummary = check(unpack(&builder, scratch.path().join("skip").as_path(), &skip))?;
+    expect_equal(summary.skipped, 1 as i64)?;
+    expect_equal(summary.symlinks, 0 as i64)?;
+    expect_false(scratch.path().join("skip/link").exists(), "no link")?;
+    mut refuse: ExtractOptions = ExtractOptions::new();
+    refuse = refuse.symlinks(SymlinkPolicy::Refuse);
+    match (unpack(&builder, scratch.path().join("refuse").as_path(), &refuse)) {
+        Result::Err(TarError::Unsupported(_, _)) => { return Result::Ok(()); }
+        _ => { return expect_true(false, "refused"); }
+    }
+}
+
+![test]
+function hard_links_reach_only_extracted_files() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    builder.file("data/original", "shared");
+    builder.hard_link("data/copy", "data/original");
+    const summary: ExtractSummary = check(unpack(&builder, scratch.path().join("ok").as_path(), &ExtractOptions::new()))?;
+    expect_equal(summary.hard_links, 1 as i64)?;
+    expect_true(text_of(scratch.path().join("ok/data/copy").as_path()) == "shared", "the same data")?;
+
+    File::write_text(scratch.path().join("secret").as_path(), "secret")?;
+    const targets: [Str; 3] = ["../secret", "/etc/passwd", "missing"];
+    for (target in targets) {
+        mut bad: Builder = Builder::new();
+        bad.hard_link("stolen", target);
+        expect_unsafe(unpack(&bad, scratch.path().join("bad").as_path(), &ExtractOptions::new()), target)?;
+    }
+    mut directory: Builder = Builder::new();
+    directory.directory("folder");
+    directory.hard_link("linked", "folder");
+    expect_unsafe(unpack(&directory, scratch.path().join("folder").as_path(), &ExtractOptions::new()), "a directory")?;
+
+    mut refused: ExtractOptions = ExtractOptions::new();
+    refused = refused.hard_links(false);
+    return expect_true(unpack(&builder, scratch.path().join("refused").as_path(), &refused).is_err(), "refused");
+}
+
+![test]
+function a_hard_link_to_a_symbolic_link_is_refused() -> Result<(), TestError> {
+    if (!symlinks_supported()) {
+        return Result::Ok(());
+    }
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut first: Builder = Builder::new();
+    first.file("file", "x");
+    first.symlink("link", "file");
+    check(unpack(&first, scratch.path(), &ExtractOptions::new()))?;
+    mut second: Builder = Builder::new();
+    second.hard_link("copy", "link");
+    return expect_unsafe(unpack(&second, scratch.path(), &ExtractOptions::new()), "a link to a link");
+}
+
+![test]
+function existing_files_are_kept_unless_replacing() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut first: Builder = Builder::new();
+    first.file("note", "first");
+    first.directory("folder");
+    check(unpack(&first, scratch.path(), &ExtractOptions::new()))?;
+
+    mut second: Builder = Builder::new();
+    second.directory("folder");
+    second.file("note", "second");
+    match (unpack(&second, scratch.path(), &ExtractOptions::new())) {
+        Result::Err(TarError::AlreadyExists(path)) => { expect_true(path == "note", "the file named")?; }
+        _ => { return expect_true(false, "an AlreadyExists error"); }
+    }
+    expect_true(text_of(scratch.path().join("note").as_path()) == "first", "kept")?;
+
+    mut replace: ExtractOptions = ExtractOptions::new();
+    replace = replace.replace(true);
+    check(unpack(&second, scratch.path(), &replace))?;
+    expect_true(text_of(scratch.path().join("note").as_path()) == "second", "replaced")?;
+
+    // A directory is never replaced by a file.
+    mut third: Builder = Builder::new();
+    third.file("folder", "not a directory");
+    expect_true(unpack(&third, scratch.path(), &replace).is_err(), "a directory stays")?;
+    return expect_true(scratch.path().join("folder").is_directory(), "still a directory");
+}
+
+![test]
+function limits_stop_an_oversized_archive() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    builder.file("a", "0123456789");
+    builder.file("b", "0123456789");
+    builder.file("c", "0123456789");
+    mut entries: ExtractOptions = ExtractOptions::new();
+    entries = entries.max_entries(2);
+    expect_true(unpack(&builder, scratch.path().join("1").as_path(), &entries).is_err(), "too many entries")?;
+    mut size: ExtractOptions = ExtractOptions::new();
+    size = size.max_entry_size(9);
+    expect_true(unpack(&builder, scratch.path().join("2").as_path(), &size).is_err(), "an entry too large")?;
+    expect_false(scratch.path().join("2/a").exists(), "nothing of it written")?;
+    mut total: ExtractOptions = ExtractOptions::new();
+    total = total.max_total_size(25);
+    match (unpack(&builder, scratch.path().join("3").as_path(), &total)) {
+        Result::Err(TarError::LimitExceeded(_, limit)) => { expect_equal(limit, 25 as i64)?; }
+        _ => { return expect_true(false, "the total limit"); }
+    }
+    expect_true(scratch.path().join("3/b").exists(), "what fit was written")?;
+    expect_false(scratch.path().join("3/c").exists(), "what did not was not")?;
+    mut generous: ExtractOptions = ExtractOptions::new();
+    generous = generous.max_entries(3).max_entry_size(10).max_total_size(30);
+    check(unpack(&builder, scratch.path().join("4").as_path(), &generous))?;
+    return Result::Ok(());
+}
+
+![test]
+function devices_and_pipes_are_skipped() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    builder.header(Header::new(EntryType::CharacterDevice, "dev/null"), "");
+    builder.header(Header::new(EntryType::Fifo, "pipe"), "");
+    builder.file("real", "x");
+    const summary: ExtractSummary = check(unpack(&builder, scratch.path(), &ExtractOptions::new()))?;
+    expect_equal(summary.skipped, 2 as i64)?;
+    expect_equal(summary.files, 1 as i64)?;
+    return expect_false(scratch.path().join("pipe").exists(), "no pipe");
+}
+
+![test]
+![target(unix)]
+function permissions_are_applied() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut builder: Builder = Builder::new();
+    mut script: Header = Header::file("run.sh", 2);
+    script.set_mode(0o4755);
+    builder.header(script, "ok");
+    mut private_file: Header = Header::file("private", 1);
+    private_file.set_mode(0o600);
+    builder.header(private_file, "p");
+    mut locked: Header = Header::directory("locked");
+    locked.set_mode(0o555);
+    builder.header(locked, "");
+    builder.file("locked/inside", "written before the directory was locked");
+    check(unpack(&builder, scratch.path(), &ExtractOptions::new()))?;
+    expect_equal(scratch.path().join("run.sh").metadata()?.permissions(), 0o755 as u32)?;
+    expect_equal(scratch.path().join("private").metadata()?.permissions(), 0o600 as u32)?;
+    expect_equal(scratch.path().join("locked").metadata()?.permissions(), 0o555 as u32)?;
+    // Let the temporary directory be removed.
+    mut unlock: Builder = Builder::new();
+    mut open: Header = Header::directory("locked");
+    open.set_mode(0o755);
+    unlock.header(open, "");
+    check(unpack(&unlock, scratch.path(), &ExtractOptions::new()))?;
+    return Result::Ok(());
+}
+
+![test]
+![target(windows)]
+function names_windows_cannot_hold_are_refused() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const names: [Str; 7] = ["CON", "dir/nul.txt", "com1", "LPT9.log", "file:stream", "trailing.", "what?"];
+    for (name in names) {
+        mut builder: Builder = Builder::new();
+        builder.file(name, "x");
+        expect_unsafe(unpack(&builder, scratch.path(), &ExtractOptions::new()), name)?;
+    }
+    return Result::Ok(());
+}

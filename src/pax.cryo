@@ -1,0 +1,226 @@
+///! PAX extended headers: the `"<length> <key>=<value>\n"` records of a
+///! `'x'` or `'g'` entry, read into `PaxRecord`s and written from them.
+///! Not part of the library's interface; `Header` carries the records.
+
+namespace Tar::pax;
+
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::slice::{ Slice };
+
+import Tar::error::{ TarError };
+import Tar::header::{ PaxRecord };
+
+/// The records in the data of a PAX extended header, in order.
+internal function parse_records(data: &Slice<u8>) -> Result<Array<PaxRecord>, TarError> {
+    mut records: Array<PaxRecord> = Array::new();
+    mut position: i64 = 0;
+    while (position < data.length()) {
+        // Trailing NULs pad some writers' headers.
+        if (data[position] == 0) {
+            mut rest: i64 = position;
+            while (rest < data.length() && data[rest] == 0) {
+                rest++;
+            }
+            if (rest == data.length()) {
+                break;
+            }
+            return Result::Err(invalid("a NUL byte between records"));
+        }
+        // The length, in decimal, counts the whole record.
+        mut index: i64 = position;
+        mut length: i64 = 0;
+        while (index < data.length() && data[index] >= 48 && data[index] <= 57) {
+            if (length > 100000000000) {
+                return Result::Err(invalid("a record length too large"));
+            }
+            length = length * 10 + ((data[index] - 48) as i64);
+            index++;
+        }
+        if (index == position || index >= data.length() || data[index] != 32) {
+            return Result::Err(invalid("a record without a length"));
+        }
+        const end: i64 = position + length;
+        if (length < 5 || end > data.length() || end <= index + 1) {
+            return Result::Err(invalid("a record length that does not match its text"));
+        }
+        if (data[end - 1] != 10) {
+            return Result::Err(invalid("a record not ended by a newline"));
+        }
+        // "key=value", the value possibly holding '=' and newlines itself.
+        const body: &Slice<u8> = data.subslice(index + 1, end - 1);
+        mut equals: i64 = -1;
+        mut scan: i64 = 0;
+        while (scan < body.length()) {
+            if (body[scan] == 61) {
+                equals = scan;
+                break;
+            }
+            scan++;
+        }
+        if (equals <= 0) {
+            return Result::Err(invalid("a record without a key"));
+        }
+        const key: Str = match (Str::from_utf8(body.subslice(0, equals))) {
+            Result::Ok(text) => { text }
+            Result::Err(_) => { return Result::Err(invalid("a key that is not UTF-8")); }
+        };
+        records.push(PaxRecord::from_bytes(key, body.subslice(equals + 1, body.length())));
+        position = end;
+    }
+    return Result::Ok(records);
+}
+
+/// The data of a PAX extended header holding `records`.
+internal function format_records(records: &Array<PaxRecord>) -> Array<u8> {
+    mut data: Array<u8> = Array::new();
+    for (record in records.iterate_references()) {
+        append_record(&data, record.key(), record.value());
+    }
+    return data;
+}
+
+/// Append one `"<length> <key>=<value>\n"` record to `data`. The length
+/// counts its own digits, so it is found by trying each digit count.
+internal function append_record(data: mut &Array<u8>, key: Str, value: &Slice<u8>) -> void {
+    // " key=value\n"
+    const body: i64 = 1 + key.length() + 1 + value.length() + 1;
+    mut digits: i64 = 1;
+    loop {
+        const total: i64 = body + digits;
+        if (decimal_digits(total) == digits) {
+            const text: String = String::from(total);
+            data.append(text.as_bytes());
+            break;
+        }
+        digits++;
+    }
+    data.push(32);
+    data.append(key.as_bytes());
+    data.push(61);
+    data.append(value);
+    data.push(10);
+}
+
+/// The number of decimal digits of a non-negative `value`.
+internal function decimal_digits(value: i64) -> i64 {
+    mut count: i64 = 1;
+    mut rest: i64 = value;
+    while (rest >= 10) {
+        rest = rest / 10;
+        count++;
+    }
+    return count;
+}
+
+/// A decimal integer record value (`size`, `uid`, `gid`), or `None` when
+/// it is anything else.
+internal function parse_integer(value: &Slice<u8>) -> Option<i64> {
+    if (value.length() == 0 || value.length() > 19) {
+        return Option::None;
+    }
+    mut result: i64 = 0;
+    for (byte in value.iter()) {
+        if (byte < 48 || byte > 57) {
+            return Option::None;
+        }
+        const digit: i64 = (byte - 48) as i64;
+        if (result > (0x7FFFFFFFFFFFFFFF - digit) / 10) {
+            return Option::None;
+        }
+        result = result * 10 + digit;
+    }
+    return Option::Some(result);
+}
+
+/// A time record value, `[-]seconds[.fraction]`, as whole seconds and
+/// nanoseconds past them (a negative time's fraction counts back from the
+/// next whole second down, so `-1.5` is `(-2, 500000000)`).
+internal function parse_time(value: &Slice<u8>) -> Option<(i64, u32)> {
+    if (value.length() == 0) {
+        return Option::None;
+    }
+    mut index: i64 = 0;
+    mut negative: boolean = false;
+    if (value[0] == 45) {
+        negative = true;
+        index = 1;
+    }
+    const start: i64 = index;
+    while (index < value.length() && value[index] != 46) {
+        index++;
+    }
+    const whole: i64 = match (parse_integer(value.subslice(start, index))) {
+        Option::Some(number) => { number }
+        Option::None => { return Option::None; }
+    };
+    mut nanoseconds: i64 = 0;
+    if (index < value.length()) {
+        // The fraction: up to nine digits count, the rest are dropped.
+        index++;
+        mut place: i64 = 0;
+        if (index == value.length()) {
+            return Option::None;
+        }
+        while (index < value.length()) {
+            const byte: u8 = value[index];
+            if (byte < 48 || byte > 57) {
+                return Option::None;
+            }
+            if (place < 9) {
+                nanoseconds = nanoseconds * 10 + ((byte - 48) as i64);
+                place++;
+            }
+            index++;
+        }
+        while (place < 9) {
+            nanoseconds = nanoseconds * 10;
+            place++;
+        }
+    }
+    if (negative) {
+        if (nanoseconds > 0) {
+            return Option::Some((-whole - 1, (1000000000 - nanoseconds) as u32));
+        }
+        return Option::Some((-whole, 0 as u32));
+    }
+    return Option::Some((whole, nanoseconds as u32));
+}
+
+/// A time as a PAX record value: whole seconds, then the nanoseconds as a
+/// fraction when there are any.
+internal function format_time(seconds: i64, nanoseconds: u32) -> String {
+    if (nanoseconds == 0) {
+        return String::from(seconds);
+    }
+    mut whole: i64 = seconds;
+    mut fraction: i64 = nanoseconds as i64;
+    mut text: String = String::new();
+    if (seconds < 0) {
+        // -2 s + 0.5 s is -1.5 s.
+        whole = seconds + 1;
+        fraction = 1000000000 - fraction;
+        text.append("-");
+        text.append(-whole);
+    } else {
+        text.append(whole);
+    }
+    text.append(".");
+    // Nine digits, then without the trailing zeros.
+    mut digits: String = String::from(fraction);
+    while (digits.length() < 9) {
+        digits.insert(0, '0');
+    }
+    mut end: i64 = 9;
+    while (end > 1 && digits.as_bytes()[end - 1] == 48) {
+        end--;
+    }
+    text.append(digits.byte_substring(0, end));
+    return text;
+}
+
+/// A `TarError::InvalidExtendedHeader` saying `reason`.
+private function invalid(reason: Str) -> TarError {
+    return TarError::InvalidExtendedHeader(String::from_str(reason));
+}

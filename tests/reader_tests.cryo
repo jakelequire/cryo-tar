@@ -1,0 +1,331 @@
+![config(testing)]
+namespace reader_tests;
+
+// The reader against damaged, truncated and unusual archives: what it
+// accepts, and how it refuses the rest.
+
+import Tar;
+import Tar::{ EntryType, ExtractOptions, Header, Reader, TarError, Writer };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::io::cursor::{ Cursor };
+import std::io::error::{ IoErrorKind };
+import std::io::traits::{ Read };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, TarError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// An archive of `headers`, the entry at `index` holding `texts[index]`.
+function archive(headers: &Array<Header>, texts: &Array<Str>) -> Array<u8> {
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut writer: Writer<Cursor> = Writer::new(&sink);
+        mut index: i64 = 0;
+        while (index < headers.length()) {
+            writer.append(&headers[index], texts[index].as_bytes()).unwrap();
+            index++;
+        }
+        writer.finish().unwrap();
+    }
+    return sink.into_inner();
+}
+
+/// An archive of one file `name` holding `text`.
+function single(name: Str, text: Str) -> Array<u8> {
+    mut headers: Array<Header> = Array::new();
+    headers.push(Header::file(name, 0));
+    mut texts: Array<Str> = Array::new();
+    texts.push(text);
+    return archive(&headers, &texts);
+}
+
+/// Recompute the checksum of the header block at `offset` in `bytes`.
+function reseal(bytes: mut &Array<u8>, offset: i64) -> void {
+    mut index: i64 = 0;
+    while (index < 8) {
+        bytes[offset + 148 + index] = 32;
+        index++;
+    }
+    mut sum: i64 = 0;
+    index = 0;
+    while (index < 512) {
+        sum = sum + (bytes[offset + index] as i64);
+        index++;
+    }
+    put_octal(bytes, offset + 148, 7, sum);
+}
+
+/// Write `value` as `width - 1` octal digits and a NUL at `offset`.
+function put_octal(bytes: mut &Array<u8>, offset: i64, width: i64, value: i64) -> void {
+    mut rest: i64 = value;
+    mut index: i64 = offset + width - 2;
+    while (index >= offset) {
+        bytes[index] = ((rest % 8) + 48) as u8;
+        rest = rest / 8;
+        index--;
+    }
+    bytes[offset + width - 1] = 0;
+}
+
+/// The first header of `bytes`, or the error reading it.
+function first_header(bytes: Array<u8>) -> Result<Option<Header>, TarError> {
+    mut source: Cursor = Cursor::new(bytes);
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    return reader.next_entry();
+}
+
+/// The first `length` bytes of `bytes`.
+function cut(bytes: &Array<u8>, length: i64) -> Array<u8> {
+    mut result: Array<u8> = Array::new();
+    result.append(bytes.as_slice().subslice(0, length));
+    return result;
+}
+
+![test]
+function a_damaged_header_fails_its_checksum() -> Result<(), TestError> {
+    mut bytes: Array<u8> = single("file.txt", "data");
+    bytes[3] = 88;
+    match (first_header(bytes)) {
+        Result::Err(error) => {
+            expect_true(error.is_corrupt_input(), "corrupt input")?;
+            match (error) {
+                TarError::ChecksumMismatch(offset) => { return expect_equal(offset, 0 as u64); }
+                _ => { return expect_true(false, "a checksum mismatch"); }
+            }
+        }
+        Result::Ok(_) => { return expect_true(false, "refused"); }
+    }
+}
+
+![test]
+function a_signed_checksum_is_accepted() -> Result<(), TestError> {
+    // Some old writers summed the bytes as signed: a name with bytes of
+    // 128 and above sums differently.
+    mut bytes: Array<u8> = single("café", "x");
+    mut index: i64 = 148;
+    while (index < 156) {
+        bytes[index] = 32;
+        index++;
+    }
+    mut signed: i64 = 0;
+    index = 0;
+    while (index < 512) {
+        const byte: i64 = bytes[index] as i64;
+        signed = signed + (byte >= 128 ? byte - 256 : byte);
+        index++;
+    }
+    put_octal(&bytes, 148, 7, signed);
+    const header: Header = check(first_header(bytes))?.unwrap();
+    return expect_true(header.path() == "café", "read");
+}
+
+![test]
+function an_archive_cut_short_is_an_unexpected_end() -> Result<(), TestError> {
+    const whole: Array<u8> = single("file.txt", "some data that is cut off");
+    // Inside the header.
+    match (first_header(cut(&whole, 300))) {
+        Result::Err(TarError::UnexpectedEnd(length)) => { expect_equal(length, 300 as u64)?; }
+        _ => { return expect_true(false, "an unexpected end in the header"); }
+    }
+    // Inside the data, read whole.
+    mut source: Cursor = Cursor::new(cut(&whole, 520));
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    check(reader.next_entry())?;
+    match (reader.read_data()) {
+        Result::Err(TarError::UnexpectedEnd(_)) => { }
+        _ => { return expect_true(false, "an unexpected end in the data"); }
+    }
+    // Inside the data, streamed.
+    mut streamed: Cursor = Cursor::new(cut(&whole, 520));
+    mut streaming: Reader<Cursor> = Reader::new(&streamed);
+    check(streaming.next_entry())?;
+    mut buffer: Array<u8> = Array::new();
+    match (streaming.read_to_end(&buffer)) {
+        Result::Err(error) => { expect_true(error.kind == IoErrorKind::UnexpectedEof, "UnexpectedEof")?; }
+        Result::Ok(_) => { return expect_true(false, "the read fails"); }
+    }
+    match (streaming.last_error()) {
+        Option::Some(TarError::UnexpectedEnd(_)) => { }
+        _ => { return expect_true(false, "last_error says why"); }
+    }
+    // Skipping data that is not there fails the same way.
+    mut skipped: Cursor = Cursor::new(cut(&whole, 520));
+    mut skipping: Reader<Cursor> = Reader::new(&skipped);
+    check(skipping.next_entry())?;
+    return expect_true(skipping.next_entry().is_err(), "skipping past the end");
+}
+
+![test]
+function an_archive_without_its_end_marker_still_ends() -> Result<(), TestError> {
+    const whole: Array<u8> = single("file.txt", "data");
+    mut source: Cursor = Cursor::new(cut(&whole, 1024));
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    expect_true(check(reader.next_entry())?.is_some(), "the entry")?;
+    expect_true(check(reader.read_data())?.as_slice() == Str::new("data").as_bytes(), "its data")?;
+    return expect_true(check(reader.next_entry())?.is_none(), "the end");
+}
+
+![test]
+function what_follows_the_marker_is_left_unread() -> Result<(), TestError> {
+    mut bytes: Array<u8> = single("file.txt", "data");
+    const length: i64 = bytes.length();
+    bytes.append(Str::new("trailing bytes of something else").as_bytes());
+    mut source: Cursor = Cursor::new(bytes);
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    check(reader.next_entry())?;
+    expect_true(check(reader.next_entry())?.is_none(), "the end")?;
+    return expect_equal(reader.position(), length as u64);
+}
+
+![test]
+function global_pax_headers_apply_until_replaced() -> Result<(), TestError> {
+    mut headers: Array<Header> = Array::new();
+    mut texts: Array<Str> = Array::new();
+    headers.push(Header::new(EntryType::Other(103), "global"));
+    texts.push("22 uname=global-owner\n14 comment=hi\n");
+    headers.push(Header::file("first", 0));
+    texts.push("1");
+    headers.push(Header::new(EntryType::Other(103), "global"));
+    texts.push("12 comment=\n");
+    headers.push(Header::file("second", 0));
+    texts.push("2");
+    mut source: Cursor = Cursor::new(archive(&headers, &texts));
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    const first: Header = check(reader.next_entry())?.unwrap();
+    expect_true(first.path() == "first", "the global header is not an entry")?;
+    expect_true(first.user_name() == "global-owner", "the global user name")?;
+    expect_true(first.extension("comment").unwrap() == Str::new("hi").as_bytes(), "the global comment")?;
+    const second: Header = check(reader.next_entry())?.unwrap();
+    expect_true(second.user_name() == "global-owner", "still in force")?;
+    expect_true(second.extension("comment").is_none(), "removed by an empty value")?;
+    return expect_true(check(reader.next_entry())?.is_none(), "the end");
+}
+
+![test]
+function malformed_pax_records_are_refused() -> Result<(), TestError> {
+    const bodies: [Str; 7] = ["5 a=b\n", "abc", "8 path=x", "7 =abc\n", "12 size=xyz\n", "13 mtime=1.x\n",
+                              "8 noeq\n"];
+    for (body in bodies) {
+        mut headers: Array<Header> = Array::new();
+        mut texts: Array<Str> = Array::new();
+        headers.push(Header::new(EntryType::Other(120), "pax"));
+        texts.push(body);
+        headers.push(Header::file("file", 0));
+        texts.push("x");
+        match (first_header(archive(&headers, &texts))) {
+            Result::Err(TarError::InvalidExtendedHeader(_)) => { }
+            _ => { return Result::Err(TestError::failed(body)); }
+        }
+    }
+    return Result::Ok(());
+}
+
+![test]
+function metadata_beyond_the_limit_is_refused() -> Result<(), TestError> {
+    mut headers: Array<Header> = Array::new();
+    mut texts: Array<Str> = Array::new();
+    mut long: String = String::from_str("2007 comment=");
+    long.push_repeated('c', 1993);
+    long.append("\n");
+    headers.push(Header::new(EntryType::Other(120), "pax"));
+    texts.push(long.as_str());
+    headers.push(Header::file("file", 0));
+    texts.push("x");
+    const bytes: Array<u8> = archive(&headers, &texts);
+    mut source: Cursor = Cursor::new(bytes.clone());
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    reader.set_metadata_limit(1000);
+    match (reader.next_entry()) {
+        Result::Err(TarError::MetadataTooLarge(limit)) => { expect_equal(limit, 1000 as i64)?; }
+        _ => { return expect_true(false, "too large"); }
+    }
+    // The default limit lets it through.
+    const header: Header = check(first_header(bytes))?.unwrap();
+    return expect_equal(header.extension("comment").unwrap().length(), 1993 as i64);
+}
+
+![test]
+function an_extended_header_needs_an_entry_after_it() -> Result<(), TestError> {
+    mut headers: Array<Header> = Array::new();
+    mut texts: Array<Str> = Array::new();
+    headers.push(Header::new(EntryType::Other(120), "pax"));
+    texts.push("12 path=abc\n");
+    match (first_header(archive(&headers, &texts))) {
+        Result::Err(error) => { return expect_true(error.is_corrupt_input(), "corrupt"); }
+        Result::Ok(_) => { return expect_true(false, "refused"); }
+    }
+}
+
+![test]
+function a_name_that_is_not_utf8_is_read_as_latin1_and_not_extracted() -> Result<(), TestError> {
+    mut bytes: Array<u8> = single("caf?", "x");
+    bytes[3] = 0xE9;
+    reseal(&bytes, 0);
+    const header: Header = check(first_header(bytes.clone()))?.unwrap();
+    expect_true(header.path() == "café", "Latin-1")?;
+    expect_false(header.has_utf8_names(), "not UTF-8")?;
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut source: Cursor = Cursor::new(bytes);
+    match (Tar::extract(&source, scratch.path(), &ExtractOptions::new())) {
+        Result::Err(error) => { return expect_true(error.is_unsafe_path(), "refused"); }
+        Result::Ok(_) => { return expect_true(false, "refused"); }
+    }
+}
+
+![test]
+function an_old_archive_marks_directories_by_a_slash() -> Result<(), TestError> {
+    mut bytes: Array<u8> = single("olddir/", "");
+    // No magic, and the type flag of the original format, NUL.
+    mut index: i64 = 257;
+    while (index < 512) {
+        bytes[index] = 0;
+        index++;
+    }
+    bytes[156] = 0;
+    reseal(&bytes, 0);
+    const header: Header = check(first_header(bytes))?.unwrap();
+    return expect_true(header.is_directory(), "a directory");
+}
+
+![test]
+function an_unknown_type_is_read_with_its_data() -> Result<(), TestError> {
+    mut headers: Array<Header> = Array::new();
+    mut texts: Array<Str> = Array::new();
+    headers.push(Header::new(EntryType::Other(90), "vendor"));
+    texts.push("vendor data");
+    mut source: Cursor = Cursor::new(archive(&headers, &texts));
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    const header: Header = check(reader.next_entry())?.unwrap();
+    expect_true(header.entry_type() == EntryType::Other(90), "the flag is kept")?;
+    return expect_true(check(reader.read_data())?.as_slice() == Str::new("vendor data").as_bytes(), "the data");
+}
+
+![test]
+function malformed_numbers_are_refused() -> Result<(), TestError> {
+    // Not octal.
+    mut letters: Array<u8> = single("file", "x");
+    letters[124] = 57;
+    reseal(&letters, 0);
+    match (first_header(letters)) {
+        Result::Err(TarError::InvalidHeader(_, offset)) => { expect_equal(offset, 0 as u64)?; }
+        _ => { return expect_true(false, "a size that is not octal"); }
+    }
+    // A negative size in base-256.
+    mut negative: Array<u8> = single("file", "x");
+    mut index: i64 = 124;
+    while (index < 136) {
+        negative[index] = 0xFF;
+        index++;
+    }
+    reseal(&negative, 0);
+    return expect_true(first_header(negative).is_err(), "a negative size");
+}

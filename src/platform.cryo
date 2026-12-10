@@ -1,0 +1,318 @@
+///! What the standard library does not do on disk, for each platform:
+///! reading and creating symbolic links, and setting a file's permissions
+///! and modification time. Not part of the library's interface.
+
+namespace Tar::platform;
+
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::mem;
+import std::encoding::utf16::{ Utf16 };
+import std::ffi::libc;
+import std::env;
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError, IoErrorKind, IoOperation };
+import std::sys::syscall;
+import std::sys::syscall::{ FILETIME };
+
+![target(linux)]
+private extern "C" {
+    function utimensat(dirfd: i32, path: u8*, times: libc::timespec*, flags: i32) -> i32;
+}
+
+![target(windows)]
+![link("kernel32")]
+private extern "C" {
+    function CreateSymbolicLinkW(link: u16*, target: u16*, flags: u32) -> u8;
+    function DeviceIoControl(device: u8*, code: u32, input: u8*, input_size: u32, output: mut u8*,
+                             output_size: u32, returned: mut u32*, overlapped: u8*) -> i32;
+}
+
+/// The length from which a Windows path is given in the verbatim form: a
+/// little below the limit, which directories meet 12 characters early.
+![target(windows)]
+private const VERBATIM_THRESHOLD: i64 = 200;
+
+![target(windows)]
+private const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 1;
+![target(windows)]
+private const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 2;
+![target(windows)]
+private const FSCTL_GET_REPARSE_POINT: u32 = 0x000900A8;
+![target(windows)]
+private const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000000C;
+![target(windows)]
+private const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
+![target(windows)]
+private const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+![target(windows)]
+private const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: i64 = 16384;
+![target(windows)]
+private const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// Seconds between 1601-01-01 (the FILETIME epoch) and 1970-01-01.
+![target(windows)]
+private const FILETIME_EPOCH_OFFSET: i64 = 11644473600;
+
+/// `path` as the operating system should be given it. On Unix, `path`
+/// itself.
+![target(unix)]
+internal function os_path(path: Path) -> PathBuf {
+    return PathBuf::from(path.as_str());
+}
+
+/// `path` as the operating system should be given it. Windows refuses a
+/// path of more than 259 characters unless it is written in the verbatim
+/// form, `\\?\C:\...`, absolute and with `\` alone between its parts, which
+/// the standard library does not write (bug 0611): a long path is given in
+/// that form, a short one as it is.
+![target(windows)]
+internal function os_path(path: Path) -> PathBuf {
+    const text: Str = path.as_str();
+    if (text.starts_with("\\\\?\\")) {
+        return PathBuf::from(text);
+    }
+    mut absolute: String = String::new();
+    if (!path.is_absolute()) {
+        // A rooted (`\dir`) or drive-relative (`C:dir`) path is left to
+        // Windows to resolve.
+        if (Path::root_length(text) > 0) {
+            return PathBuf::from(text);
+        }
+        match (env::current_directory()) {
+            Option::Some(directory) => {
+                absolute.append(directory.as_str());
+                absolute.append("\\");
+            }
+            Option::None => { return PathBuf::from(text); }
+        }
+    }
+    absolute.append(text);
+    if (absolute.length() < VERBATIM_THRESHOLD) {
+        return PathBuf::from(text);
+    }
+    const native: PathBuf = Path::from(absolute.as_str()).normalize();
+    const normal: Str = native.as_path().as_str();
+    mut verbatim: String = String::new();
+    if (normal.starts_with("\\\\")) {
+        verbatim.append("\\\\?\\UNC\\");
+        verbatim.append(normal.byte_substring(2, normal.length()));
+    } else {
+        verbatim.append("\\\\?\\");
+        verbatim.append(normal);
+    }
+    return PathBuf::from(verbatim.as_str());
+}
+
+/// The directory at `path` as the operating system should be given it for
+/// listing: `os_path`, ending in a separator when it is verbatim, so the
+/// standard library's `*` pattern joins it with `\`.
+internal function os_directory(path: Path) -> PathBuf {
+    const native: PathBuf = os_path(path);
+    const text: Str = native.as_path().as_str();
+    if (text.starts_with("\\\\?\\") && !text.ends_with("\\")) {
+        mut with_separator: String = String::from_str(text);
+        with_separator.append("\\");
+        return PathBuf::from(with_separator.as_str());
+    }
+    return native;
+}
+
+/// The target of the symbolic link at `path`, with `/` between its parts.
+![target(unix)]
+internal function read_link(path: Path) -> Result<String, IoError> {
+    mut c_path: String = String::with_null(path.as_str());
+    mut size: i64 = 256;
+    loop {
+        mut buffer: Array<u8> = Array::new();
+        buffer.resize(size, 0);
+        const count: i64 = libc::readlink(c_path.as_pointer(), buffer.as_mutable_pointer(), size as u64);
+        if (count < 0) {
+            const error: IoError = IoError::last_os_error();
+            mem::drop(c_path);
+            return Result::Err(error.with_context(IoOperation::ReadMetadata, path));
+        }
+        if (count < size) {
+            mem::drop(c_path);
+            buffer.truncate(count);
+            return match (String::from_utf8(buffer)) {
+                Result::Ok(text) => { Result::Ok(text) }
+                Result::Err(_) => { Result::Err(IoError::new(IoErrorKind::InvalidData, 0).with_context(IoOperation::ReadMetadata, path)) }
+            };
+        }
+        size = size * 2;
+    }
+}
+
+/// The target of the symbolic link (or junction) at `path`, with `/`
+/// between its parts: the reparse point's print name.
+![target(windows)]
+internal function read_link(path: Path) -> Result<String, IoError> {
+    const wide: Array<u16> = Utf16::encode(os_path(path).as_path().as_str());
+    const share: u32 = syscall::FILE_SHARE_READ | syscall::FILE_SHARE_WRITE | syscall::FILE_SHARE_DELETE;
+    const handle: u8* = syscall::CreateFileW(wide.as_pointer(), 0, share, null, syscall::OPEN_EXISTING,
+        syscall::FILE_FLAG_BACKUP_SEMANTICS | syscall::FILE_FLAG_OPEN_REPARSE_POINT, null);
+    if ((handle as i64) == -1) {
+        return Result::Err(IoError::last_os_error().with_context(IoOperation::ReadMetadata, path));
+    }
+    mut buffer: Array<u8> = Array::new();
+    buffer.resize(MAXIMUM_REPARSE_DATA_BUFFER_SIZE, 0);
+    mut returned: u32 = 0;
+    const ok: i32 = DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, null, 0, buffer.as_mutable_pointer(),
+                                    buffer.length() as u32, &returned, null);
+    const error: IoError = IoError::last_os_error();
+    syscall::CloseHandle(handle);
+    if (ok == 0) {
+        return Result::Err(error.with_context(IoOperation::ReadMetadata, path));
+    }
+    const tag: u32 = read_u32(&buffer, 0);
+    // REPARSE_DATA_BUFFER: the tag, the data length and a reserved word,
+    // then the substitute and print names' offsets and lengths in bytes,
+    // then (for a symbolic link only) its flags, then the names.
+    mut names_at: i64 = 16;
+    if (tag == IO_REPARSE_TAG_SYMLINK) {
+        names_at = 20;
+    } else if (tag != IO_REPARSE_TAG_MOUNT_POINT) {
+        return Result::Err(IoError::new(IoErrorKind::InvalidInput, 0).with_context(IoOperation::ReadMetadata, path));
+    }
+    const print_offset: i64 = read_u16(&buffer, 12) as i64;
+    const print_length: i64 = read_u16(&buffer, 14) as i64;
+    mut units: Array<u16> = Array::new();
+    mut index: i64 = 0;
+    while (index < print_length / 2) {
+        const at: i64 = names_at + print_offset + index * 2;
+        if (at + 1 >= buffer.length()) {
+            break;
+        }
+        units.push(read_u16(&buffer, at));
+        index++;
+    }
+    const text: String = Utf16::decode_lossy(units.as_slice());
+    return Result::Ok(text.replace("\\", "/"));
+}
+
+/// Make a symbolic link at `link` pointing to `target`, whose parts are
+/// separated by `/`.
+![target(unix)]
+internal function create_symlink(target: Str, link: Path, directory: boolean) -> Result<(), IoError> {
+    mut c_target: String = String::with_null(target);
+    mut c_link: String = String::with_null(link.as_str());
+    const rc: i32 = libc::symlink(c_target.as_pointer(), c_link.as_pointer());
+    const err: i32 = libc::errno();
+    mem::drop(c_target);
+    mem::drop(c_link);
+    if (rc != 0) {
+        return Result::Err(IoError::from_errno(err).with_context(IoOperation::Create, link));
+    }
+    return Result::Ok(());
+}
+
+/// Make a symbolic link at `link` pointing to `target`, whose parts are
+/// separated by `/`; `directory` when the target is a directory, which
+/// Windows records in the link. Without Developer Mode or the right to
+/// create symbolic links, Windows refuses it (`PermissionDenied`).
+![target(windows)]
+internal function create_symlink(target: Str, link: Path, directory: boolean) -> Result<(), IoError> {
+    const native: String = target.replace("/", "\\");
+    const wide_target: Array<u16> = Utf16::encode(native.as_str());
+    const wide_link: Array<u16> = Utf16::encode(os_path(link).as_path().as_str());
+    mut flags: u32 = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if (directory) {
+        flags = flags | SYMBOLIC_LINK_FLAG_DIRECTORY;
+    }
+    if (CreateSymbolicLinkW(wide_link.as_pointer(), wide_target.as_pointer(), flags) != 0) {
+        return Result::Ok(());
+    }
+    mut code: u32 = syscall::GetLastError();
+    if (code == ERROR_INVALID_PARAMETER) {
+        // Windows before the unprivileged flag existed refuses it: try
+        // again without.
+        flags = flags & ~SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+        if (CreateSymbolicLinkW(wide_link.as_pointer(), wide_target.as_pointer(), flags) != 0) {
+            return Result::Ok(());
+        }
+        code = syscall::GetLastError();
+    }
+    return Result::Err(IoError::from_windows_error(code).with_context(IoOperation::Create, link));
+}
+
+/// Set the permission bits of the file or directory at `path`.
+![target(unix)]
+internal function set_permissions(path: Path, mode: u32) -> Result<(), IoError> {
+    mut c_path: String = String::with_null(path.as_str());
+    const rc: i32 = libc::chmod(c_path.as_pointer(), mode);
+    const err: i32 = libc::errno();
+    mem::drop(c_path);
+    if (rc != 0) {
+        return Result::Err(IoError::from_errno(err).with_context(IoOperation::SetPermissions, path));
+    }
+    return Result::Ok(());
+}
+
+/// Windows has no permission bits; nothing is set.
+![target(windows)]
+internal function set_permissions(path: Path, mode: u32) -> Result<(), IoError> {
+    return Result::Ok(());
+}
+
+/// Set the modification time of the entry at `path`, not following a
+/// final symbolic link.
+![target(linux)]
+internal function set_modified_time(path: Path, seconds: i64, nanoseconds: u32) -> Result<(), IoError> {
+    mut c_path: String = String::with_null(path.as_str());
+    // The access time is left as it is (UTIME_OMIT).
+    mut times: [libc::timespec; 2] = [
+        libc::timespec { tv_sec: 0, tv_nsec: 1073741822 },
+        libc::timespec { tv_sec: seconds, tv_nsec: nanoseconds as i64 }
+    ];
+    const rc: i32 = utimensat(libc::AT_FDCWD, c_path.as_pointer(), &times[0], libc::AT_SYMLINK_NOFOLLOW);
+    const err: i32 = libc::errno();
+    mem::drop(c_path);
+    if (rc != 0) {
+        return Result::Err(IoError::from_errno(err).with_context(IoOperation::SetPermissions, path));
+    }
+    return Result::Ok(());
+}
+
+/// Set the modification time of the entry at `path`, not following a
+/// final symbolic link.
+![target(windows)]
+internal function set_modified_time(path: Path, seconds: i64, nanoseconds: u32) -> Result<(), IoError> {
+    const wide: Array<u16> = Utf16::encode(os_path(path).as_path().as_str());
+    const share: u32 = syscall::FILE_SHARE_READ | syscall::FILE_SHARE_WRITE | syscall::FILE_SHARE_DELETE;
+    const handle: u8* = syscall::CreateFileW(wide.as_pointer(), FILE_WRITE_ATTRIBUTES, share, null,
+        syscall::OPEN_EXISTING, syscall::FILE_FLAG_BACKUP_SEMANTICS | syscall::FILE_FLAG_OPEN_REPARSE_POINT, null);
+    if ((handle as i64) == -1) {
+        return Result::Err(IoError::last_os_error().with_context(IoOperation::SetPermissions, path));
+    }
+    // Times before 1601 cannot be written; they become 1601.
+    mut ticks: i64 = 0;
+    if (seconds > -FILETIME_EPOCH_OFFSET) {
+        ticks = (seconds + FILETIME_EPOCH_OFFSET) * 10000000 + (nanoseconds as i64) / 100;
+    }
+    const written: FILETIME = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFFFFFF) as u32,
+        dwHighDateTime: ((ticks >> 32) & 0xFFFFFFFF) as u32
+    };
+    const ok: i32 = syscall::SetFileTime(handle, null, null, &written);
+    const error: IoError = IoError::last_os_error();
+    syscall::CloseHandle(handle);
+    if (ok == 0) {
+        return Result::Err(error.with_context(IoOperation::SetPermissions, path));
+    }
+    return Result::Ok(());
+}
+
+/// The little-endian `u32` at `at` in `buffer`.
+![target(windows)]
+private function read_u32(buffer: &Array<u8>, at: i64) -> u32 {
+    return (buffer[at] as u32) | ((buffer[at + 1] as u32) << 8) | ((buffer[at + 2] as u32) << 16)
+        | ((buffer[at + 3] as u32) << 24);
+}
+
+/// The little-endian `u16` at `at` in `buffer`.
+![target(windows)]
+private function read_u16(buffer: &Array<u8>, at: i64) -> u16 {
+    return ((buffer[at] as u32) | ((buffer[at + 1] as u32) << 8)) as u16;
+}

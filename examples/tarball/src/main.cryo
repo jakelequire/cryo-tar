@@ -1,0 +1,102 @@
+namespace Tarball;
+
+// Pack a directory into a tar archive, list one, or unpack one safely:
+//
+//   tarball create <archive.tar> <directory> [name]
+//   tarball list <archive.tar>
+//   tarball extract <archive.tar> <destination>
+
+import Tar;
+import Tar::{ ExtractOptions, ExtractSummary, Header, Reader, TarError, Writer };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::env;
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+
+/// Pack `directory` into the archive at `archive`, its entries under `name`.
+function create(archive: Path, directory: Path, name: Str) -> Result<(), TarError> {
+    mut file: File = File::create(archive)?;
+    mut writer: Writer<File> = Writer::new(&file);
+    writer.set_reproducible(true);
+    writer.append_directory_all(name, directory)?;
+    writer.finish()?;
+    fmt::println(f"packed {directory} into {archive}");
+    return Result::Ok(());
+}
+
+/// Print each entry of the archive at `archive`, as `tar -tv` does.
+function list(archive: Path) -> Result<(), TarError> {
+    mut file: File = File::open(archive)?;
+    mut reader: Reader<File> = Reader::new(&file);
+    loop {
+        match (reader.next_entry()?) {
+            Option::Some(header) => { fmt::println(f"{describe(&header)}"); }
+            Option::None => { return Result::Ok(()); }
+        }
+    }
+}
+
+/// One line about an entry: its kind, permissions, size and path.
+function describe(header: &Header) -> String {
+    mut line: String = String::new();
+    if (header.is_directory()) {
+        line.append("d ");
+    } else if (header.is_symlink()) {
+        line.append("l ");
+    } else if (header.is_hard_link()) {
+        line.append("h ");
+    } else {
+        line.append("- ");
+    }
+    line.append(f"{header.mode():o} {header.size():>10} {header.path()}");
+    if (header.is_symlink() || header.is_hard_link()) {
+        line.append(f" -> {header.link_target()}");
+    }
+    return line;
+}
+
+/// Unpack the archive at `archive` into `destination`.
+function extract(archive: Path, destination: Path) -> Result<(), TarError> {
+    mut file: File = File::open(archive)?;
+    const summary: ExtractSummary = Tar::extract(&file, destination, &ExtractOptions::new())?;
+    fmt::println(f"{summary.files} files, {summary.directories} directories, {summary.symlinks} symbolic links, {summary.hard_links} hard links ({summary.bytes} bytes); {summary.skipped} skipped");
+    return Result::Ok(());
+}
+
+function main() -> i32 {
+    const arguments: Array<String> = env::args();
+    if (arguments.length() < 3) {
+        fmt::eprintln("usage: tarball create <archive.tar> <directory> [name]");
+        fmt::eprintln("       tarball list <archive.tar>");
+        fmt::eprintln("       tarball extract <archive.tar> <destination>");
+        return 2;
+    }
+    const command: Str = arguments.get_reference(1).unwrap().as_str();
+    const archive: Path = Path::from(arguments.get_reference(2).unwrap().as_str());
+    mut result: Result<(), TarError> = Result::Ok(());
+    if (command == "list") {
+        result = list(archive);
+    } else if (command == "create" && arguments.length() > 3) {
+        const directory: Path = Path::from(arguments.get_reference(3).unwrap().as_str());
+        mut name: Str = "";
+        if (arguments.length() > 4) {
+            name = arguments.get_reference(4).unwrap().as_str();
+        }
+        result = create(archive, directory, name);
+    } else if (command == "extract" && arguments.length() > 3) {
+        result = extract(archive, Path::from(arguments.get_reference(3).unwrap().as_str()));
+    } else {
+        fmt::eprintln(f"unknown command `{command}`: use create, list or extract");
+        return 2;
+    }
+    match (result) {
+        Result::Ok(_) => { return 0; }
+        Result::Err(error) => {
+            fmt::eprintln(f"error: {error}");
+            return 1;
+        }
+    }
+}

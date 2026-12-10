@@ -1,0 +1,275 @@
+///! The 512-byte header block: where each field lies, and how numbers and
+///! text are read from and written to it. Shared by the reader and the
+///! writer; not part of the library's interface.
+
+namespace Tar::block;
+
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+
+/// The size of a header block, and the unit an entry's data is padded to.
+internal const BLOCK_SIZE: i64 = 512;
+
+internal const NAME_OFFSET: i64 = 0;
+internal const NAME_LENGTH: i64 = 100;
+internal const MODE_OFFSET: i64 = 100;
+internal const UID_OFFSET: i64 = 108;
+internal const GID_OFFSET: i64 = 116;
+internal const ID_LENGTH: i64 = 8;
+internal const SIZE_OFFSET: i64 = 124;
+internal const MTIME_OFFSET: i64 = 136;
+internal const TIME_LENGTH: i64 = 12;
+internal const CHECKSUM_OFFSET: i64 = 148;
+internal const CHECKSUM_LENGTH: i64 = 8;
+internal const TYPE_OFFSET: i64 = 156;
+internal const LINK_OFFSET: i64 = 157;
+internal const LINK_LENGTH: i64 = 100;
+internal const MAGIC_OFFSET: i64 = 257;
+internal const VERSION_OFFSET: i64 = 263;
+internal const USER_NAME_OFFSET: i64 = 265;
+internal const GROUP_NAME_OFFSET: i64 = 297;
+internal const OWNER_NAME_LENGTH: i64 = 32;
+internal const MAJOR_OFFSET: i64 = 329;
+internal const MINOR_OFFSET: i64 = 337;
+internal const PREFIX_OFFSET: i64 = 345;
+internal const PREFIX_LENGTH: i64 = 155;
+
+/// The archive formats a header's magic identifies.
+internal type enum Magic with [Eq, Clone] {
+    /// POSIX ustar: `"ustar\0"` and version `"00"`, with a name prefix.
+    Ustar;
+    /// GNU tar's own: `"ustar "` and version `" \0"`, without one.
+    Gnu;
+    /// The original Unix format, with no magic and no owner names.
+    V7;
+}
+
+/// The number of bytes needed to pad `length` to a whole block.
+internal function padding_for(length: i64) -> i64 {
+    const rest: i64 = length % BLOCK_SIZE;
+    if (rest == 0) {
+        return 0;
+    }
+    return BLOCK_SIZE - rest;
+}
+
+/// The field of `length` bytes at `offset` in `block`.
+internal function field(block: &Slice<u8>, offset: i64, length: i64) -> &Slice<u8> {
+    return block.subslice(offset, offset + length);
+}
+
+/// A text field's bytes, up to its first NUL.
+internal function text(block: &Slice<u8>, offset: i64, length: i64) -> &Slice<u8> {
+    mut end: i64 = offset;
+    while (end < offset + length && block[end] != 0) {
+        end++;
+    }
+    return block.subslice(offset, end);
+}
+
+/// Whether every byte of `block` is zero: the end-of-archive marker.
+internal function is_zero(block: &Slice<u8>) -> boolean {
+    for (byte in block.iter()) {
+        if (byte != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The format `block`'s magic and version fields name.
+internal function magic_of(block: &Slice<u8>) -> Magic {
+    // "ustar" in both POSIX and GNU headers.
+    if (block[257] == 117 && block[258] == 115 && block[259] == 116 && block[260] == 97 && block[261] == 114) {
+        if (block[262] == 0 && block[263] == 48 && block[264] == 48) {
+            return Magic::Ustar;
+        }
+        if (block[262] == 32 && block[263] == 32 && block[264] == 0) {
+            return Magic::Gnu;
+        }
+        // A "ustar\0" magic with another version: read as POSIX.
+        if (block[262] == 0) {
+            return Magic::Ustar;
+        }
+        return Magic::Gnu;
+    }
+    return Magic::V7;
+}
+
+/// The two sums a header's checksum may be: of its bytes read plain,
+/// as the standard says, and read signed, as some old writers computed it.
+/// The checksum field itself counts as eight spaces.
+internal function checksums(block: &Slice<u8>) -> (i64, i64) {
+    mut plain: i64 = 0;
+    mut signed: i64 = 0;
+    mut index: i64 = 0;
+    while (index < BLOCK_SIZE) {
+        mut byte: u8 = block[index];
+        if (index >= CHECKSUM_OFFSET && index < CHECKSUM_OFFSET + CHECKSUM_LENGTH) {
+            byte = 32;
+        }
+        plain = plain + (byte as i64);
+        if (byte >= 128) {
+            signed = signed + (byte as i64) - 256;
+        } else {
+            signed = signed + (byte as i64);
+        }
+        index++;
+    }
+    return (plain, signed);
+}
+
+/// A numeric field's value: octal digits (with leading spaces or zeros,
+/// ended by a space or NUL), or GNU's base-256 form, whose first byte has
+/// its high bit set (`0x80` for a positive number, `0xFF` for a negative
+/// one). An empty field is 0. `None` when the field holds anything else,
+/// or a number beyond an `i64`.
+internal function parse_number(bytes: &Slice<u8>) -> Option<i64> {
+    if (bytes.length() > 0 && bytes[0] >= 128) {
+        return parse_base256(bytes);
+    }
+    mut index: i64 = 0;
+    while (index < bytes.length() && (bytes[index] == 32 || bytes[index] == 0)) {
+        index++;
+    }
+    mut value: i64 = 0;
+    mut digits: i64 = 0;
+    while (index < bytes.length()) {
+        const byte: u8 = bytes[index];
+        if (byte == 32 || byte == 0) {
+            break;
+        }
+        if (byte < 48 || byte > 55) {
+            return Option::None;
+        }
+        if (value > (0x7FFFFFFFFFFFFFFF >> 3)) {
+            return Option::None;
+        }
+        value = value * 8 + ((byte - 48) as i64);
+        digits++;
+        index++;
+    }
+    // Only spaces and NULs may follow the digits.
+    while (index < bytes.length()) {
+        if (bytes[index] != 32 && bytes[index] != 0) {
+            return Option::None;
+        }
+        index++;
+    }
+    return Option::Some(value);
+}
+
+/// The base-256 number in `bytes`, two's complement, its first byte's
+/// high bit the marker.
+internal function parse_base256(bytes: &Slice<u8>) -> Option<i64> {
+    const negative: boolean = (bytes[0] & 0x40) != 0;
+    mut first: u8 = bytes[0] & 0x7F;
+    if (negative) {
+        first = bytes[0];
+    }
+    // Every byte beyond the last eight must be pure sign extension.
+    mut index: i64 = 0;
+    const leading: i64 = bytes.length() - 8;
+    mut value: u64 = 0;
+    while (index < bytes.length()) {
+        mut byte: u8 = bytes[index];
+        if (index == 0) {
+            byte = first;
+        }
+        if (index < leading) {
+            if ((negative && byte != 0xFF) || (!negative && byte != 0)) {
+                return Option::None;
+            }
+        } else {
+            value = (value << 8) | (byte as u64);
+        }
+        index++;
+    }
+    const result: i64 = value as i64;
+    if (negative != (result < 0)) {
+        return Option::None;
+    }
+    return Option::Some(result);
+}
+
+/// Write `value` into the `length`-byte field at `offset` as octal digits,
+/// zero-padded and ended by a NUL. False, writing nothing, when it is
+/// negative or needs more than `length - 1` digits.
+internal function put_octal(block: mut &Array<u8>, offset: i64, length: i64, value: i64) -> boolean {
+    if (value < 0 || !fits_octal(value, length)) {
+        return false;
+    }
+    mut rest: i64 = value;
+    mut index: i64 = offset + length - 2;
+    while (index >= offset) {
+        block[index] = ((rest % 8) + 48) as u8;
+        rest = rest / 8;
+        index--;
+    }
+    block[offset + length - 1] = 0;
+    return true;
+}
+
+/// Whether `value` fits a `length`-byte octal field: `length - 1` digits.
+internal function fits_octal(value: i64, length: i64) -> boolean {
+    if (value < 0) {
+        return false;
+    }
+    const digits: i64 = length - 1;
+    if (digits >= 21) {
+        return true;
+    }
+    const limit: i64 = 1 << (digits * 3);
+    return value < limit;
+}
+
+/// Write `value` into the `length`-byte field at `offset` in GNU's
+/// base-256 form, which holds any `i64`.
+internal function put_base256(block: mut &Array<u8>, offset: i64, length: i64, value: i64) -> void {
+    mut rest: u64 = value as u64;
+    mut index: i64 = offset + length - 1;
+    while (index > offset) {
+        block[index] = (rest & 0xFF) as u8;
+        if (value < 0) {
+            rest = (rest >> 8) | 0xFF00000000000000;
+        } else {
+            rest = rest >> 8;
+        }
+        index--;
+    }
+    if (value < 0) {
+        block[offset] = 0xFF;
+    } else {
+        block[offset] = 0x80;
+    }
+}
+
+/// Copy `bytes` into the `length`-byte field at `offset`, the rest left
+/// zero. The caller has checked they fit.
+internal function put_text(block: mut &Array<u8>, offset: i64, bytes: &Slice<u8>) -> void {
+    mut index: i64 = 0;
+    while (index < bytes.length()) {
+        block[offset + index] = bytes[index];
+        index++;
+    }
+}
+
+/// Fill in `block`'s checksum field from its other bytes: six octal
+/// digits, a NUL and a space.
+internal function seal(block: mut &Array<u8>) -> void {
+    mut index: i64 = CHECKSUM_OFFSET;
+    while (index < CHECKSUM_OFFSET + CHECKSUM_LENGTH) {
+        block[index] = 32;
+        index++;
+    }
+    const sums: (i64, i64) = checksums(block.as_slice());
+    put_octal(block, CHECKSUM_OFFSET, 7, sums.0);
+    block[CHECKSUM_OFFSET + 7] = 32;
+}
+
+/// A block of zeros.
+internal function zero_block() -> Array<u8> {
+    mut block: Array<u8> = Array::new();
+    block.resize(BLOCK_SIZE, 0);
+    return block;
+}

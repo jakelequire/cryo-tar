@@ -1,0 +1,482 @@
+///! An entry's metadata: `Header`, what kind of entry it is (`EntryType`),
+///! and the PAX records it carries beyond the standard fields
+///! (`PaxRecord`).
+///!
+///! A `Header` is what `Reader.next_entry` returns and what `Writer`
+///! writes. It holds the entry's values, not the block they were read
+///! from: a long path or a large size arrives the same way whether the
+///! archive spelled it in the ustar fields, in a GNU long name or in a PAX
+///! record, and the writer chooses the encoding again.
+///!
+///! ```cryo
+///! import Tar::{ Header };
+///!
+///! function script_header(length: i64) -> Header {
+///!     mut header: Header = Header::file("bin/install.sh", length);
+///!     header.set_mode(0o755);
+///!     header.set_modified_time(1700000000, 0);
+///!     return header;
+///! }
+///! ```
+
+namespace Tar::header;
+
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::slice::{ Slice };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::fmt::error::{ FormatError };
+
+/// The permissions a new file entry has: `rw-r--r--`.
+public const DEFAULT_FILE_MODE: u32 = 0o644;
+
+/// The permissions a new directory, link or executable entry has:
+/// `rwxr-xr-x`.
+public const DEFAULT_DIRECTORY_MODE: u32 = 0o755;
+
+/// What an entry is.
+public type enum EntryType with [Eq, Clone, Debug] {
+    /// A regular file, with data (`'0'`, or `'\0'` in old archives).
+    Regular;
+    /// A hard link to an entry earlier in the archive (`'1'`).
+    HardLink;
+    /// A symbolic link (`'2'`).
+    Symlink;
+    /// A character device (`'3'`).
+    CharacterDevice;
+    /// A block device (`'4'`).
+    BlockDevice;
+    /// A directory (`'5'`).
+    Directory;
+    /// A named pipe (`'6'`).
+    Fifo;
+    /// A contiguous file (`'7'`): a regular file to every reader but a few.
+    Contiguous;
+    /// Another type flag, such as a GNU sparse file (`'S'`) or a vendor's
+    /// own: the flag byte.
+    Other(u8);
+}
+
+implement enum EntryType {
+    /// The entry type a header's type flag names. `'\0'` is `Regular`.
+    public static from_flag(flag: u8) -> EntryType {
+        return match (flag) {
+            0 => { EntryType::Regular }
+            48 => { EntryType::Regular }
+            49 => { EntryType::HardLink }
+            50 => { EntryType::Symlink }
+            51 => { EntryType::CharacterDevice }
+            52 => { EntryType::BlockDevice }
+            53 => { EntryType::Directory }
+            54 => { EntryType::Fifo }
+            55 => { EntryType::Contiguous }
+            _ => { EntryType::Other(flag) }
+        };
+    }
+
+    /// The type flag written for this entry type.
+    public flag(&this) -> u8 {
+        return match (this) {
+            EntryType::Regular => { 48 }
+            EntryType::HardLink => { 49 }
+            EntryType::Symlink => { 50 }
+            EntryType::CharacterDevice => { 51 }
+            EntryType::BlockDevice => { 52 }
+            EntryType::Directory => { 53 }
+            EntryType::Fifo => { 54 }
+            EntryType::Contiguous => { 55 }
+            EntryType::Other(flag) => { flag }
+        };
+    }
+
+    /// Whether an entry of this type has data in the archive: a regular or
+    /// contiguous file, or a type this library does not know. Links,
+    /// directories, devices and pipes have none, whatever size their
+    /// header records.
+    public has_data(&this) -> boolean {
+        return match (this) {
+            EntryType::HardLink => { false }
+            EntryType::Symlink => { false }
+            EntryType::CharacterDevice => { false }
+            EntryType::BlockDevice => { false }
+            EntryType::Directory => { false }
+            EntryType::Fifo => { false }
+            _ => { true }
+        };
+    }
+}
+
+/// One record of a PAX extended header: a key and its value. The value is
+/// bytes, because a few keys (extended attributes among them) hold binary
+/// data; most are UTF-8 text.
+public type struct PaxRecord with [Eq, Clone] {
+    private record_key: String;
+    private record_value: Array<u8>;
+
+    /// A record of `key` with the text `value`.
+    public static new(key: Str, value: Str) -> PaxRecord {
+        mut bytes: Array<u8> = Array::new();
+        bytes.append(value.as_bytes());
+        return PaxRecord { record_key: String::from_str(key), record_value: bytes };
+    }
+
+    /// A record of `key` with the bytes `value`.
+    public static from_bytes(key: Str, value: &Slice<u8>) -> PaxRecord {
+        mut bytes: Array<u8> = Array::new();
+        bytes.append(value);
+        return PaxRecord { record_key: String::from_str(key), record_value: bytes };
+    }
+
+    /// The record's key, such as `"SCHILY.xattr.user.origin"`.
+    public key(&this) -> Str {
+        return this.record_key.as_str();
+    }
+
+    /// The record's value, as bytes.
+    public value(&this) -> &Slice<u8> {
+        return this.record_value.as_slice();
+    }
+
+    /// The record's value as text, or `None` when it is not UTF-8.
+    public value_str(&this) -> Option<Str> {
+        return match (Str::from_utf8(this.record_value.as_slice())) {
+            Result::Ok(text) => { Option::Some(text) }
+            Result::Err(_) => { Option::None }
+        };
+    }
+}
+
+/// The metadata of one entry of an archive.
+///
+/// Paths are written with `/` between their parts, as tar archives store
+/// them. A directory's path may end in `/`; the writer adds one when it is
+/// missing. Times are seconds since the Unix epoch, with nanoseconds where
+/// a PAX header gave them.
+public type struct Header {
+    private entry_path: String;
+    private link: String;
+    private kind: EntryType;
+    private permission_bits: u32;
+    private user: u64;
+    private group: u64;
+    private user_text: String;
+    private group_text: String;
+    private data_size: i64;
+    private seconds: i64;
+    private nanoseconds: u32;
+    private major: u32;
+    private minor: u32;
+    private records: Array<PaxRecord>;
+    private utf8_names: boolean;
+    private sparse: boolean;
+
+    /// A header for an entry of `kind` at `path`, with no data, owned by
+    /// user and group 0, modified at the epoch, and the default
+    /// permissions for its kind.
+    public static new(kind: EntryType, path: Str) -> Header {
+        mut mode: u32 = DEFAULT_FILE_MODE;
+        if (kind == EntryType::Directory || kind == EntryType::Symlink) {
+            mode = DEFAULT_DIRECTORY_MODE;
+        }
+        return Header {
+            entry_path: String::from_str(path),
+            link: String::new(),
+            kind: kind,
+            permission_bits: mode,
+            user: 0,
+            group: 0,
+            user_text: String::new(),
+            group_text: String::new(),
+            data_size: 0,
+            seconds: 0,
+            nanoseconds: 0,
+            major: 0,
+            minor: 0,
+            records: Array::new(),
+            utf8_names: true,
+            sparse: false
+        };
+    }
+
+    /// A header for a regular file at `path` holding `size` bytes.
+    public static file(path: Str, size: i64) -> Header {
+        mut header: Header = Header::new(EntryType::Regular, path);
+        header.data_size = size;
+        return header;
+    }
+
+    /// A header for a directory at `path`.
+    public static directory(path: Str) -> Header {
+        return Header::new(EntryType::Directory, path);
+    }
+
+    /// A header for a symbolic link at `path` pointing to `target`.
+    public static symlink(path: Str, target: Str) -> Header {
+        mut header: Header = Header::new(EntryType::Symlink, path);
+        header.link = String::from_str(target);
+        header.permission_bits = 0o777;
+        return header;
+    }
+
+    /// A header for a hard link at `path` to the entry at `target`, which
+    /// the archive holds earlier.
+    public static hard_link(path: Str, target: Str) -> Header {
+        mut header: Header = Header::new(EntryType::HardLink, path);
+        header.link = String::from_str(target);
+        return header;
+    }
+
+    /// The entry's path in the archive.
+    public path(&this) -> Str {
+        return this.entry_path.as_str();
+    }
+
+    /// What a link entry points to: a symbolic link's target, or the path
+    /// of the entry a hard link shares its data with. Empty for other
+    /// entries.
+    public link_target(&this) -> Str {
+        return this.link.as_str();
+    }
+
+    /// What the entry is.
+    public entry_type(&this) -> EntryType {
+        return this.kind.clone();
+    }
+
+    /// The permission bits, with the set-user-ID, set-group-ID and sticky
+    /// bits: `0o644` for `rw-r--r--`.
+    public mode(&this) -> u32 {
+        return this.permission_bits;
+    }
+
+    /// The owner's numeric user ID.
+    public uid(&this) -> u64 {
+        return this.user;
+    }
+
+    /// The owner's numeric group ID.
+    public gid(&this) -> u64 {
+        return this.group;
+    }
+
+    /// The owner's user name, or empty when the archive records none.
+    public user_name(&this) -> Str {
+        return this.user_text.as_str();
+    }
+
+    /// The owner's group name, or empty when the archive records none.
+    public group_name(&this) -> Str {
+        return this.group_text.as_str();
+    }
+
+    /// The length of the entry's data in bytes: 0 for an entry with none.
+    public size(&this) -> i64 {
+        return this.data_size;
+    }
+
+    /// When the entry was last modified, in whole seconds since the Unix
+    /// epoch; negative before it.
+    public modified_time(&this) -> i64 {
+        return this.seconds;
+    }
+
+    /// The nanoseconds past `modified_time`, which only a PAX header
+    /// records; 0 otherwise.
+    public modified_nanoseconds(&this) -> u32 {
+        return this.nanoseconds;
+    }
+
+    /// A device entry's major number.
+    public device_major(&this) -> u32 {
+        return this.major;
+    }
+
+    /// A device entry's minor number.
+    public device_minor(&this) -> u32 {
+        return this.minor;
+    }
+
+    /// The PAX records the entry carries beyond the fields this type holds
+    /// (extended attributes, access times, comments), in the order they
+    /// were read or added. Records of global headers that apply to the
+    /// entry come first.
+    public extensions(&this) -> &Array<PaxRecord> {
+        return &this.records;
+    }
+
+    /// The value of the PAX record `key`, or `None` when the entry has
+    /// none. When a key appears more than once, the last record wins.
+    public extension(&this, key: Str) -> Option<&Slice<u8>> {
+        mut index: i64 = this.records.length() - 1;
+        while (index >= 0) {
+            if (this.records[index].key() == key) {
+                return Option::Some(this.records[index].value());
+            }
+            index--;
+        }
+        return Option::None;
+    }
+
+    /// Whether the entry is a regular (or contiguous) file.
+    public is_file(&this) -> boolean {
+        return this.kind == EntryType::Regular || this.kind == EntryType::Contiguous;
+    }
+
+    /// Whether the entry is a directory.
+    public is_directory(&this) -> boolean {
+        return this.kind == EntryType::Directory;
+    }
+
+    /// Whether the entry is a symbolic link.
+    public is_symlink(&this) -> boolean {
+        return this.kind == EntryType::Symlink;
+    }
+
+    /// Whether the entry is a hard link.
+    public is_hard_link(&this) -> boolean {
+        return this.kind == EntryType::HardLink;
+    }
+
+    /// Whether the path and link target were stored as UTF-8. An old
+    /// archive may store them in another encoding; this library then reads
+    /// each byte as the character of the same number (Latin-1), and
+    /// extraction refuses the entry rather than create a file under a name
+    /// the archive did not mean.
+    public has_utf8_names(&this) -> boolean {
+        return this.utf8_names;
+    }
+
+    /// Whether the entry is a sparse file in one of GNU tar's encodings.
+    /// Its data is then the encoded form, which this library reads as it
+    /// is but does not expand; extraction refuses it.
+    public is_sparse(&this) -> boolean {
+        return this.sparse;
+    }
+
+    /// Set the entry's path in the archive.
+    public set_path(mut &this, path: Str) -> void {
+        this.entry_path = String::from_str(path);
+        this.utf8_names = true;
+    }
+
+    /// Set what a link entry points to.
+    public set_link_target(mut &this, target: Str) -> void {
+        this.link = String::from_str(target);
+    }
+
+    /// Set what the entry is.
+    public set_entry_type(mut &this, kind: EntryType) -> void {
+        this.kind = kind;
+    }
+
+    /// Set the permission bits (the low 12 bits of `mode` are kept).
+    public set_mode(mut &this, mode: u32) -> void {
+        this.permission_bits = mode & 0o7777;
+    }
+
+    /// Set the owner's numeric user ID.
+    public set_uid(mut &this, uid: u64) -> void {
+        this.user = uid;
+    }
+
+    /// Set the owner's numeric group ID.
+    public set_gid(mut &this, gid: u64) -> void {
+        this.group = gid;
+    }
+
+    /// Set the owner's user name.
+    public set_user_name(mut &this, name: Str) -> void {
+        this.user_text = String::from_str(name);
+    }
+
+    /// Set the owner's group name.
+    public set_group_name(mut &this, name: Str) -> void {
+        this.group_text = String::from_str(name);
+    }
+
+    /// Set the length of the entry's data in bytes.
+    public set_size(mut &this, size: i64) -> void {
+        this.data_size = size;
+    }
+
+    /// Set when the entry was last modified: seconds since the Unix epoch,
+    /// and nanoseconds past them (below 1,000,000,000).
+    public set_modified_time(mut &this, seconds: i64, nanoseconds: u32) -> void {
+        this.seconds = seconds;
+        this.nanoseconds = nanoseconds % 1000000000;
+    }
+
+    /// Set a device entry's major and minor numbers.
+    public set_device(mut &this, major: u32, minor: u32) -> void {
+        this.major = major;
+        this.minor = minor;
+    }
+
+    /// Add a PAX record for the writer to store with the entry. Only the
+    /// PAX format can store one.
+    public add_extension(mut &this, record: PaxRecord) -> void {
+        this.records.push(record);
+    }
+
+    /// Remove every PAX record the entry carries.
+    public clear_extensions(mut &this) -> void {
+        this.records.clear();
+    }
+
+    internal set_utf8_names(mut &this, utf8: boolean) -> void {
+        this.utf8_names = utf8;
+    }
+
+    internal set_sparse(mut &this, sparse: boolean) -> void {
+        this.sparse = sparse;
+    }
+
+    internal set_path_owned(mut &this, path: String) -> void {
+        this.entry_path = path;
+    }
+
+    internal set_link_owned(mut &this, target: String) -> void {
+        this.link = target;
+    }
+
+    internal take_records(mut &this, records: Array<PaxRecord>) -> void {
+        this.records = records;
+    }
+}
+
+implement trait Clone for struct Header {
+    clone(&this) -> Header {
+        return Header {
+            entry_path: this.entry_path.clone(),
+            link: this.link.clone(),
+            kind: this.kind.clone(),
+            permission_bits: this.permission_bits,
+            user: this.user,
+            group: this.group,
+            user_text: this.user_text.clone(),
+            group_text: this.group_text.clone(),
+            data_size: this.data_size,
+            seconds: this.seconds,
+            nanoseconds: this.nanoseconds,
+            major: this.major,
+            minor: this.minor,
+            records: this.records.clone(),
+            utf8_names: this.utf8_names,
+            sparse: this.sparse
+        };
+    }
+}
+
+/// What a header holds, for diagnostics: `Header { path: "src/lib.cryo",
+/// entry_type: Regular, size: 1200, mode: 420 }`, the mode in decimal.
+implement trait Debug for struct Header {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.debug_struct("Header")
+            .field("path", &this.entry_path)
+            .field("entry_type", &this.kind)
+            .field("size", &this.data_size)
+            .field("mode", &this.permission_bits)
+            .finish();
+    }
+}

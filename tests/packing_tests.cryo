@@ -1,0 +1,200 @@
+![config(testing)]
+namespace packing_tests;
+
+// Packing files and directories from disk with `append_file` and
+// `append_directory_all`.
+
+import Tar;
+import Tar::{ ExtractOptions, Header, Reader, TarError, Writer };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::io::cursor::{ Cursor };
+import std::io::error::{ IoErrorKind };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, TarError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// Make a small tree under `root`.
+function make_tree(root: Path) -> Result<(), TestError> {
+    Directory::create_all(root.join("sub/empty").as_path())?;
+    File::write_text(root.join("a.txt").as_path(), "a\n")?;
+    File::write_text(root.join("B.txt").as_path(), "bee\n")?;
+    File::write_text(root.join("z.txt").as_path(), "")?;
+    File::write_text(root.join("sub/c.txt").as_path(), "sea\n")?;
+    return Result::Ok(());
+}
+
+/// The archive of the directory at `path`, packed under `name`.
+function pack(name: Str, path: Path, reproducible: boolean) -> Result<Array<u8>, TarError> {
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut writer: Writer<Cursor> = Writer::new(&sink);
+        writer.set_reproducible(reproducible);
+        writer.append_directory_all(name, path)?;
+        writer.finish()?;
+    }
+    return Result::Ok(sink.into_inner());
+}
+
+/// The headers of `bytes`, each with its data as text.
+function entries(bytes: Array<u8>) -> Result<Array<(Header, String)>, TarError> {
+    mut source: Cursor = Cursor::new(bytes);
+    mut reader: Reader<Cursor> = Reader::new(&source);
+    mut result: Array<(Header, String)> = Array::new();
+    loop {
+        match (reader.next_entry()?) {
+            Option::Some(header) => {
+                const data: Array<u8> = reader.read_data()?;
+                result.push((header, String::from_utf8(data).unwrap()));
+            }
+            Option::None => { return Result::Ok(result); }
+        }
+    }
+}
+
+/// The paths of `entries`, joined by spaces.
+function paths_of(entries: &Array<(Header, String)>) -> String {
+    mut text: String = String::new();
+    for (entry in entries.iterate_references()) {
+        if (!text.is_empty()) {
+            text.append(" ");
+        }
+        text.append(entry.0.path());
+    }
+    return text;
+}
+
+![test]
+function a_directory_is_packed_in_name_order() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const root: PathBuf = scratch.path().join("tree");
+    make_tree(root.as_path())?;
+    const packed: Array<(Header, String)> = check(entries(check(pack("pkg/", root.as_path(), true))?))?;
+    const paths: String = paths_of(&packed);
+    expect_true(paths == "pkg/ pkg/B.txt pkg/a.txt pkg/sub/ pkg/sub/c.txt pkg/sub/empty/ pkg/z.txt", paths.as_str())?;
+    expect_true(packed[0].0.is_directory(), "pkg is a directory")?;
+    expect_true(packed[1].1 == "bee\n", "B.txt's data")?;
+    expect_true(packed[4].1 == "sea\n", "sub/c.txt's data")?;
+    expect_equal(packed[6].0.size(), 0 as i64)?;
+    for (entry in packed.iterate_references()) {
+        expect_equal(entry.0.modified_time(), 0 as i64)?;
+        expect_equal(entry.0.uid(), 0 as u64)?;
+        expect_true(entry.0.user_name() == "", "no owner name")?;
+        expect_equal(entry.0.mode(), (entry.0.is_directory() ? 0o755 : 0o644) as u32)?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function an_empty_name_packs_what_the_directory_holds() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    make_tree(scratch.path())?;
+    const packed: Array<(Header, String)> = check(entries(check(pack("", scratch.path(), true))?))?;
+    const paths: String = paths_of(&packed);
+    return expect_true(paths == "B.txt a.txt sub/ sub/c.txt sub/empty/ z.txt", paths.as_str());
+}
+
+![test]
+function packing_reproducibly_makes_the_same_bytes() -> Result<(), TestError> {
+    const first: TemporaryDirectory = TemporaryDirectory::create()?;
+    make_tree(first.path())?;
+    const second: TemporaryDirectory = TemporaryDirectory::create()?;
+    make_tree(second.path())?;
+    const one: Array<u8> = check(pack("pkg", first.path(), true))?;
+    const two: Array<u8> = check(pack("pkg", second.path(), true))?;
+    return expect_true(one.as_slice() == two.as_slice(), "identical archives");
+}
+
+![test]
+function packing_records_times_and_permissions() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    make_tree(scratch.path())?;
+    const packed: Array<(Header, String)> = check(entries(check(pack("pkg", scratch.path(), false))?))?;
+    const seconds: i64 = scratch.path().join("a.txt").metadata()?.modified_seconds();
+    expect_true(seconds > 0, "a time")?;
+    expect_true(packed[2].0.path() == "pkg/a.txt", "a.txt")?;
+    return expect_equal(packed[2].0.modified_time(), seconds);
+}
+
+![test]
+function what_is_packed_extracts_to_the_same_tree() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const root: PathBuf = scratch.path().join("tree");
+    make_tree(root.as_path())?;
+    mut source: Cursor = Cursor::new(check(pack("copy", root.as_path(), false))?);
+    const destination: PathBuf = scratch.path().join("out");
+    check(Tar::extract(&source, destination.as_path(), &ExtractOptions::new()))?;
+    expect_true(File::read_text(destination.join("copy/sub/c.txt").as_path())? == "sea\n", "sub/c.txt")?;
+    expect_true(destination.join("copy/sub/empty").metadata()?.is_directory(), "the empty directory")?;
+    return expect_true(File::read_text(destination.join("copy/B.txt").as_path())? == "bee\n", "B.txt");
+}
+
+![test]
+function symbolic_links_are_stored_not_followed() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    // Make the link by extracting one, so the test needs no other way.
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut writer: Writer<Cursor> = Writer::new(&sink);
+        check(writer.append(&Header::directory("tree"), Str::new("").as_bytes()))?;
+        check(writer.append(&Header::file("tree/target", 0), Str::new("data").as_bytes()))?;
+        check(writer.append(&Header::symlink("tree/link", "target"), Str::new("").as_bytes()))?;
+        check(writer.finish())?;
+    }
+    mut source: Cursor = Cursor::new(sink.into_inner());
+    match (Tar::extract(&source, scratch.path(), &ExtractOptions::new())) {
+        Result::Ok(_) => { }
+        Result::Err(_) => {
+            // This machine cannot make symbolic links (Windows without
+            // Developer Mode); there is nothing to pack.
+            return Result::Ok(());
+        }
+    }
+    const packed: Array<(Header, String)> = check(entries(check(pack("tree", scratch.path().join("tree").as_path(),
+                                                                     true))?))?;
+    const paths: String = paths_of(&packed);
+    expect_true(paths == "tree/ tree/link tree/target", paths.as_str())?;
+    expect_true(packed[1].0.is_symlink(), "a link")?;
+    expect_true(packed[1].0.link_target() == "target", "its target")?;
+    expect_equal(packed[1].0.size(), 0 as i64)?;
+    return expect_equal(packed[1].0.mode(), 0o777 as u32);
+}
+
+![test]
+function a_missing_path_is_an_io_error() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    mut sink: Cursor = Cursor::empty();
+    mut writer: Writer<Cursor> = Writer::new(&sink);
+    match (writer.append_file("missing", scratch.path().join("missing").as_path())) {
+        Result::Err(error) => { return expect_true(error.io_kind() == IoErrorKind::NotFound, "not found"); }
+        Result::Ok(_) => { return expect_true(false, "refused"); }
+    }
+}
+
+![test]
+function packing_a_file_as_a_directory_is_refused() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const file: PathBuf = scratch.path().join("file");
+    File::write_text(file.as_path(), "x")?;
+    mut sink: Cursor = Cursor::empty();
+    mut writer: Writer<Cursor> = Writer::new(&sink);
+    match (writer.append_directory_all("", file.as_path())) {
+        Result::Err(TarError::Unsupported(_, _)) => { }
+        _ => { return expect_true(false, "refused"); }
+    }
+    // A named file is packed as a file, alone.
+    check(writer.append_directory_all("file", file.as_path()))?;
+    return expect_false(writer.last_error().is_none(), "the refusal is remembered");
+}
