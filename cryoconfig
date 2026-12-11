@@ -10,3 +10,11 @@ version = "0.1.0"
 [compiler]
 
 [dependencies]
+
+[package]
+description = "Tar archives from Cryo: read, write and safely unpack them."
+keywords = ["tar", "archive"]
+categories = ["compression", "encoding"]
+license = "MIT"
+repository = "https://github.com/jakelequire/cryo-tar"
+cryo = ">=1.0.0"

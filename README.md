@@ -1,6 +1,6 @@
 # cryo-tar
 
-Tar archives from Cryo: read, write and safely unpack them, in Cryo alone.
+Tar archives from Cryo: read, write and safely unpack them.
 
 - **Streams of any size.** A `Reader` walks an archive read from any
   `Read`, and a `Writer` writes one to any `Write`, from the standard
